@@ -5,28 +5,6 @@ declare module 'common' {
 }
 
 /**
- * The Strange Eons application object.
- */
-declare const Eons: typeof StrangeEons & StrangeEons;
-
-/**
- * The active editor, or null if there is no active editor.
- */
-declare const Editor: StrangeEonsEditor | null;
-
-/**
- * The component owned by the active component editor, or null.
- */
-declare const Component: GameComponent | null;
-
-/**
- * The active plug-in invocation context, or null outside a plug-in call.
- */
-declare const PluginContext: JavaType_ca_cgjennings_apps_arkham_plugins_PluginContext | null;
-
-
-
-/**
  * The path or URL that identifies the source file of the running script.
  * If the script is being run directly from a code editor, this will be the
  * string `"Quickscript"`.
