@@ -18,13 +18,18 @@ import org.fife.ui.rtextarea.Gutter;
  * @author Chris Jennings <https://cgjennings.ca/contact>
  * @since 3.4
  */
-public class ScriptCodeSupport extends DefaultCodeSupport {
+public class ScriptCodeSupport extends TypeScriptCodeSupport {
 
     @Override
     public void install(CodeEditorBase editor) {
         super.install(editor);
         StrangeRhinoParser parser = new StrangeRhinoParser(editor);
         editor.getTextArea().addParser(parser);
+    }
+
+    @Override
+    protected boolean isDiagnosticsParserEnabled() {
+        return false;
     }
 
     @Override

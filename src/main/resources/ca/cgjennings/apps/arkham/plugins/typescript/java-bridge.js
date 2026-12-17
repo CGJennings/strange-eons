@@ -18,6 +18,7 @@ importClass(arkham.plugins.typescript.Overview);
 importClass(arkham.plugins.typescript.JavaTypes);
 importClass(java.util.ArrayList);
 var COMPILER_OPTIONS = {
+    allowJs: true,
     checkJs: true,
     sourceMap: true,
     target: ts.ScriptTarget.ES5,

@@ -2,17 +2,18 @@ package ca.cgjennings.ui.textedit;
 
 import ca.cgjennings.algo.StaggeredDelay;
 import ca.cgjennings.apps.arkham.StrangeEons;
-import ca.cgjennings.apps.arkham.plugins.typescript.CodeAction;
+import ca.cgjennings.apps.arkham.plugins.ScriptMonkey;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompilationFactory;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompilationRoot;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompletionInfo;
 import ca.cgjennings.apps.arkham.plugins.typescript.Diagnostic;
 import ca.cgjennings.apps.arkham.plugins.typescript.EditableSourceUnit;
-import ca.cgjennings.apps.arkham.plugins.typescript.FileTextChanges;
+import ca.cgjennings.apps.arkham.plugins.typescript.JavaTypes;
 import ca.cgjennings.apps.arkham.plugins.typescript.NavigationTree;
 import ca.cgjennings.apps.arkham.plugins.typescript.Overview;
 import ca.cgjennings.apps.arkham.plugins.typescript.SourceUnit;
 import ca.cgjennings.apps.arkham.plugins.typescript.TSLanguageServices;
+import ca.cgjennings.apps.arkham.project.ProjectUtilities;
 import ca.cgjennings.text.MarkdownTransformer;
 import ca.cgjennings.ui.IconProvider;
 import static ca.cgjennings.ui.textedit.NavigationPoint.*;
@@ -22,10 +23,17 @@ import java.awt.Font;
 import java.awt.Point;
 import java.awt.event.MouseEvent;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.swing.Icon;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.Document;
@@ -103,7 +111,9 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                 fileChanged(file);
             }
         });
-        editor.getTextArea().addParser(new TSParser(editor));
+        if (isDiagnosticsParserEnabled()) {
+            editor.getTextArea().addParser(new TSParser(editor));
+        }
     }
 
     @Override
@@ -113,6 +123,8 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
             ac.uninstall();
             ac = null;
         }
+        clearAuxiliaryUnits();
+        lastAnalyzedSource = null;
         
         editor.getTextArea().setToolTipSupplier(null);
     }
@@ -124,12 +136,23 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
 
     @Override
     public void fileChanged(File file) {
+        CompilationRoot previousRoot = root;
         this.file = file;
         root = CompilationFactory.forFile(file);
         fileName = root.getSuggestedIdentifier(file);
+        clearAuxiliaryUnits(previousRoot);
+        lastAnalyzedSource = null;
         if (root != null && root.get(fileName) == null) {
-            root.add(new EditableSourceUnit(fileName, file));
+            if (file != null) {
+                root.add(new EditableSourceUnit(fileName, file));
+            } else {
+                root.add(new SourceUnit(fileName, editor == null ? "" : editor.getTextArea().getText()));
+            }
         }
+    }
+
+    protected boolean isDiagnosticsParserEnabled() {
+        return true;
     }
 
     private CodeEditorBase editor;
@@ -137,6 +160,245 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     private String fileName;
     private CompilationRoot root;
     private AutoCompletion ac;
+    private String lastAnalyzedSource;
+    private final Map<String, SourceUnit> auxiliaryUnits = new HashMap<>();
+    private static final String AUX_PREFIX = "__se_ts_support/";
+    private static final Pattern USE_LIBRARY_PATTERN = Pattern.compile("\\buse[Ll]ibrary\\s*\\(\\s*(['\"])([^'\"\\r\\n]+)\\1\\s*\\)");
+    private static final Pattern IMPORT_CLASS_PATTERN = Pattern.compile("\\bimportClass\\s*\\(\\s*(?:(['\"])([^'\"\\r\\n]+)\\1|([A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+))\\s*\\)");
+    private static final Pattern IMPORT_PACKAGE_PATTERN = Pattern.compile("\\bimportPackage\\s*\\(\\s*(?:(['\"])([^'\"\\r\\n]+)\\1|([A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+))\\s*\\)");
+    private static final Pattern LIBRARY_MODULE_PATTERN = Pattern.compile("\\bdeclare\\s+module\\s+[A-Za-z_$][\\w$]*\\s*\\{");
+    private static final Pattern TOP_LEVEL_CLOSE_PATTERN = Pattern.compile("(?m)^}\\s*$");
+
+    private void updateSourceContext(String sourceText) {
+        if (root == null || fileName == null) {
+            return;
+        }
+
+        SourceUnit source = root.get(fileName);
+        if (source != null) {
+            source.update(sourceText);
+        }
+
+        if (sourceText == null || sourceText.equals(lastAnalyzedSource)) {
+            return;
+        }
+        lastAnalyzedSource = sourceText;
+
+        final Map<String, String> generatedUnits = new HashMap<>();
+        final Set<String> importedLibraries = new HashSet<>();
+        final Set<String> importedClasses = new HashSet<>();
+        final Set<String> importedPackages = new HashSet<>();
+        addSharedDocumentationTypes(generatedUnits);
+        importedLibraries.add("common");
+        addLibraryTypeInfo("common", generatedUnits);
+        try {
+            String commonSource = ScriptMonkey.getLibrary("common");
+            generatedUnits.put(auxiliaryUnitPath("lib", "common", ".js"), commonSource);
+            collectDependencies(commonSource, generatedUnits, importedLibraries, importedClasses, importedPackages, 1);
+        } catch (IOException ex) {
+            StrangeEons.log.log(Level.FINE, "could not load common library type context", ex);
+        }
+        collectDependencies(sourceText, generatedUnits, importedLibraries, importedClasses, importedPackages, 0);
+
+        for (String packageName : importedPackages) {
+            String declaration = JavaTypes.getTypeScriptTypeInfoForPackage(packageName);
+            if (declaration != null && !declaration.isBlank()) {
+                generatedUnits.put(auxiliaryUnitPath("java-package", packageName, ".d.ts"), declaration);
+            }
+        }
+
+        for (String className : importedClasses) {
+            if (isCoveredByImportedPackage(className, importedPackages)) {
+                continue;
+            }
+            String declaration = JavaTypes.getTypeScriptTypeInfo(className);
+            if (declaration != null && !declaration.isBlank()) {
+                generatedUnits.put(auxiliaryUnitPath("java", className, ".d.ts"), declaration);
+            }
+        }
+
+        reconcileAuxiliaryUnits(generatedUnits);
+    }
+
+    private void collectDependencies(String sourceText, Map<String, String> generatedUnits, Set<String> importedLibraries, Set<String> importedClasses, Set<String> importedPackages, int depth) {
+        if (sourceText == null || sourceText.isBlank() || depth > 16) {
+            return;
+        }
+
+        Matcher m = IMPORT_CLASS_PATTERN.matcher(sourceText);
+        while (m.find()) {
+            String className = m.group(2);
+            if (className == null) {
+                className = m.group(3);
+            }
+            if (className != null && !className.isBlank()) {
+                importedClasses.add(className.trim());
+            }
+        }
+
+        m = IMPORT_PACKAGE_PATTERN.matcher(sourceText);
+        while (m.find()) {
+            String packageName = m.group(2);
+            if (packageName == null) {
+                packageName = m.group(3);
+            }
+            if (packageName != null && !packageName.isBlank()) {
+                importedPackages.add(packageName.trim());
+            }
+        }
+
+        m = USE_LIBRARY_PATTERN.matcher(sourceText);
+        while (m.find()) {
+            String libName = m.group(2);
+            if (libName == null || libName.isBlank()) {
+                continue;
+            }
+            libName = libName.trim();
+            if (!importedLibraries.add(libName)) {
+                continue;
+            }
+
+            boolean hasAuthoredTypes = addLibraryTypeInfo(libName, generatedUnits);
+
+            String librarySource;
+            try {
+                librarySource = ScriptMonkey.getLibrary(libName);
+            } catch (IOException ex) {
+                StrangeEons.log.log(Level.FINE, "could not load library type context: " + libName, ex);
+                continue;
+            }
+            if (!hasAuthoredTypes) {
+                generatedUnits.put(auxiliaryUnitPath("lib", libName, ".js"), librarySource);
+            }
+            collectDependencies(librarySource, generatedUnits, importedLibraries, importedClasses, importedPackages, depth + 1);
+        }
+    }
+
+    private boolean addLibraryTypeInfo(String libName, Map<String, String> generatedUnits) {
+        if (ScriptMonkey.isLibraryNameAURL(libName)) {
+            return addResourceLibraryTypeInfo(libName, generatedUnits);
+        }
+        boolean current = addTypeResource("libraries/" + libName + ".d.ts", "types/" + libName, generatedUnits, false);
+        boolean documented = addTypeResource("libraries/typescript/" + libName + ".d.ts", "types/doc-" + libName, generatedUnits, true);
+        return current || documented;
+    }
+
+    private boolean addResourceLibraryTypeInfo(String libName, Map<String, String> generatedUnits) {
+        int slash = libName.lastIndexOf('/');
+        int dot = libName.lastIndexOf('.');
+        String typeName;
+        if (dot > slash) {
+            typeName = libName.substring(0, dot) + ".d.ts";
+        } else {
+            typeName = libName + ".d.ts";
+        }
+        try {
+            String dts = ScriptMonkey.getLibrary(typeName);
+            if (dts != null && !dts.isBlank()) {
+                generatedUnits.put(auxiliaryUnitPath("types", typeName, ".d.ts"), dts);
+                return true;
+            }
+        } catch (IOException ex) {
+            // resource libraries are not required to have a type sidecar
+        }
+        return false;
+    }
+
+    private void addSharedDocumentationTypes(Map<String, String> generatedUnits) {
+        addTypeResource("libraries/typescript/Packages.d.ts", "types/shared/Packages", generatedUnits, false);
+        addTypeResource("libraries/typescript/common-docs.d.ts", "types/shared/common-docs", generatedUnits, false);
+    }
+
+    private boolean addTypeResource(String resourcePath, String outputName, Map<String, String> generatedUnits, boolean exposeModuleGlobals) {
+        try {
+            String dts = ProjectUtilities.getResourceText(resourcePath);
+            if (dts == null || dts.isBlank()) {
+                return false;
+            }
+            if (exposeModuleGlobals) {
+                dts = exposeAmbientModuleBody(dts);
+            }
+            generatedUnits.put(auxiliaryUnitPath(outputName, "", ".d.ts"), dts);
+            return true;
+        } catch (IOException ex) {
+            // optional typing resource
+        }
+        return false;
+    }
+
+    private String exposeAmbientModuleBody(String dts) {
+        Matcher m = LIBRARY_MODULE_PATTERN.matcher(dts);
+        if (!m.find()) {
+            return dts;
+        }
+        Matcher closeMatcher = TOP_LEVEL_CLOSE_PATTERN.matcher(dts);
+        if (!closeMatcher.region(m.end(), dts.length()).find()) {
+            return dts;
+        }
+        return dts.substring(0, m.start())
+                + dts.substring(m.end(), closeMatcher.start());
+    }
+
+    private String auxiliaryUnitPath(String category, String label, String extension) {
+        String normalized = label.replace('\\', '/').replaceAll("[^A-Za-z0-9._/-]", "_");
+        if (normalized.isEmpty()) {
+            return AUX_PREFIX + category + extension;
+        }
+        return AUX_PREFIX + category + '/' + normalized + extension;
+    }
+
+    private boolean isCoveredByImportedPackage(String className, Set<String> importedPackages) {
+        String normalizedClass = JavaTypes.normalizeScriptClassName(className);
+        int dot = normalizedClass.lastIndexOf('.');
+        if (dot <= 0) {
+            return false;
+        }
+        String classPackage = normalizedClass.substring(0, dot);
+        for (String packageName : importedPackages) {
+            if (classPackage.equals(JavaTypes.normalizeScriptPackageName(packageName))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void reconcileAuxiliaryUnits(Map<String, String> generatedUnits) {
+        List<String> toRemove = new ArrayList<>();
+        for (String id : auxiliaryUnits.keySet()) {
+            if (!generatedUnits.containsKey(id)) {
+                toRemove.add(id);
+            }
+        }
+        for (String id : toRemove) {
+            SourceUnit unit = auxiliaryUnits.remove(id);
+            if (unit != null) {
+                root.remove(unit);
+            }
+        }
+        for (Map.Entry<String, String> e : generatedUnits.entrySet()) {
+            SourceUnit unit = auxiliaryUnits.get(e.getKey());
+            if (unit == null) {
+                unit = new SourceUnit(e.getKey(), e.getValue());
+                auxiliaryUnits.put(e.getKey(), unit);
+                root.add(unit);
+            } else {
+                unit.update(e.getValue());
+            }
+        }
+    }
+
+    private void clearAuxiliaryUnits() {
+        clearAuxiliaryUnits(root);
+    }
+
+    private void clearAuxiliaryUnits(CompilationRoot owner) {
+        if (owner != null) {
+            for (SourceUnit unit : auxiliaryUnits.values()) {
+                owner.remove(unit);
+            }
+        }
+        auxiliaryUnits.clear();
+    }
 
     private class TSToolTips implements ToolTipSupplier {
         @Override
@@ -177,6 +439,8 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                 result.setError(null);
                 result.clearNotices();
 
+                updateSourceContext(rsd.getText(0, rsd.getLength()));
+
                 Gutter gutter = editor.getScrollPane().getGutter();
                 gutter.removeAllTrackingIcons();
 
@@ -213,15 +477,12 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
 
         @Override
         protected List<Completion> getCompletionsImpl(JTextComponent jtc) {
-            if (root == null || fileName == null) {
+            if (root == null || fileName == null || !TSLanguageServices.getShared().isLoaded()) {
                 return Collections.emptyList();
             }
 
             String text = jtc.getText();
-            SourceUnit source = root.get(fileName);
-//            if (source != null) {
-//                source.update(text);
-//            }
+            updateSourceContext(text);
             
             final String prefix = getAlreadyEnteredText(jtc);
             final int caret = jtc.getCaretPosition();
@@ -273,7 +534,7 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         private Segment seg = new Segment();
 
         private boolean isValidChar(char ch) {
-            return Character.isJavaIdentifierPart(ch);
+            return Character.isJavaIdentifierPart(ch) || ch == '@';
         }
 
         @Override
@@ -294,11 +555,8 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
             if (source.name != null && source.name.startsWith(prefix)) {
                 comp = new TSCompletion();
             }
-        } else if (source.hasAction) {
+        } else if (source.name != null && source.name.startsWith(prefix)) {
             comp = new TSCompletion();
-            System.out.println(comp.toString());
-        } else {
-            System.out.println("other?");
         }
 
         // fill in common basic values --- avoids need for long constructor
@@ -345,7 +603,7 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
 
         @Override
         public String getInputText() {
-            return "";
+            return source.name;
         }
 
         @Override
@@ -365,20 +623,12 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
 
         @Override
         public String getSummary() {
+            if (!TSLanguageServices.getShared().isLoaded()) {
+                return null;
+            }
             if (root != null) {
                 CompletionInfo.EntryDetails details = root.getCodeCompletionDetails(fileName, position, source);
                 if (details != null) {
-                    if (details.actions != null) {
-                        for (int i = 0; i < details.actions.size(); ++i) {
-                            System.out.println("ACTION #" + (i + 1));
-                            CodeAction action = details.actions.get(i);
-                            System.out.println(action.description);
-                            for (FileTextChanges changes : action.changes) {
-                                System.out.println(changes);
-                            }
-                        }
-                    }
-                    
                     return details.toMarkup(markdown, styleTag);
                 }
             }

@@ -1,5 +1,6 @@
 package ca.cgjennings.apps.arkham.plugins.typescript;
 
+import ca.cgjennings.apps.arkham.BusyDialog;
 import ca.cgjennings.apps.arkham.StrangeEons;
 import ca.cgjennings.apps.arkham.TextEncoding;
 import ca.cgjennings.apps.arkham.plugins.engine.SEScriptEngine;
@@ -16,6 +17,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import javax.script.ScriptException;
+import javax.swing.SwingUtilities;
+
 import org.mozilla.javascript.Context;
 
 /**
@@ -33,19 +36,32 @@ import org.mozilla.javascript.Context;
  * @author Chris Jennings <https://cgjennings.ca/contact>
  */
 public final class TSLanguageServices {
-    private static volatile TSLanguageServices shared = new TSLanguageServices();
+    private static volatile TSLanguageServices shared;
     private final boolean debuggable = StrangeEons.getReleaseType() == StrangeEons.ReleaseType.DEVELOPMENT;
     private volatile boolean hasLoaded;
     private Thread workerThread;
     private BlockingQueue<Request<?>> queue = new LinkedBlockingQueue<>();
     private SEScriptEngine engine;
-    private ServiceInterface services;    
+    private ServiceInterface services;
 
     /**
      * Returns the shared default instance.
      * @return a shared instance
      */
     public static TSLanguageServices getShared() {
+        if (shared == null) {
+            synchronized (TSLanguageServices.class) {
+                if (shared == null) {
+                    if (SwingUtilities.isEventDispatchThread()) {
+                        new BusyDialog( "Starting TypeScript services", () -> {
+                            shared = new TSLanguageServices();
+                        });
+                    } else {
+                        shared = new TSLanguageServices();
+                    }
+                }
+            }
+        }
         return shared;
     }
 

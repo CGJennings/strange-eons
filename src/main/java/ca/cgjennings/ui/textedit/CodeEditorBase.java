@@ -71,7 +71,6 @@ public class CodeEditorBase extends JPanel {
 
         scroll = new RTextScrollPane(textArea);
         scroll.setIconRowHeaderEnabled(true);
-        // scroll.setFoldIndicatorEnabled(true);
         add(scroll, BorderLayout.CENTER);
         
         errorStrip = new ErrorStrip(textArea);

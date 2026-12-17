@@ -9,6 +9,22 @@ compiler and language services, along with a *bridge script* that adapts calls a
 datatypes from the Java side to the TypeScript library side and vice-versa.
 
 This folder contains the source code, in TypeScript, for that bridge script.
+The bridge is used for both `.ts` and `.js` editor language services
+(including completion and quick info), so compiler options in the bridge
+must preserve JavaScript support (`allowJs`/`checkJs`) as well as TypeScript.
+On the Java side, editor support augments language-service context by scanning
+scripts for `useLibrary(...)`, `importClass(...)`, and `importPackage(...)`
+calls and adding inferred library sources and generated `.d.ts` stubs for
+imported Java classes/packages.
+
+The authored library definitions under
+`src/main/resources/resources/libraries/typescript` originated in the
+Strange Eons documentation project (`script-lib-types`). They are loaded as
+shared reference material and adapted from ambient modules into the global
+scope used by `useLibrary(...)`. For the current application `common.d.ts`
+takes precedence. Resource URL libraries can provide an adjacent `.d.ts`
+file, while the original `.js` remains available for inference and dependency
+discovery.
 
 ## Building
 

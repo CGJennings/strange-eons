@@ -199,8 +199,10 @@ public class CompilationRoot {
     public CompletionInfo.EntryDetails getCodeCompletionDetails(String fileName, int position, CompletionInfo.Entry completion) {
         log.log(Level.FINE, "getting completion details for \"{0}:{1}\"", new Object[] {fileName, position});
         CompletionInfo.EntryDetails details = ts.getCodeCompletionDetails(langService(), fileName, position, completion);
-        details.kind = completion.kind;
-        details.kindModifiers = completion.kindModifiers;
+        if (details != null) {
+            details.kind = completion.kind;
+            details.kindModifiers = completion.kindModifiers;
+        }
         return details;
     }
     
