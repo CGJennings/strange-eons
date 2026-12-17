@@ -3,6 +3,7 @@ package ca.cgjennings.apps.arkham.plugins.typescript;
 import ca.cgjennings.apps.arkham.StrangeEons;
 import ca.cgjennings.apps.arkham.project.ProjectUtilities;
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -23,6 +24,8 @@ public class CompilationRoot {
     private final TSLanguageServices ts;
     private final Map<String,SourceUnit> map = Collections.synchronizedMap(new HashMap<>());
     private Object langService;
+    private boolean languageServicePending;
+    private final List<Consumer<Object>> languageServiceActions = new ArrayList<>();
     
     /**
      * Creates a new, empty compilation root.
@@ -187,6 +190,15 @@ public class CompilationRoot {
         Collections.sort(ci.entries);
         return ci;
     }
+
+    public void getCodeCompletions(String fileName, int position, Consumer<CompletionInfo> callback) {
+        withLanguageService(service -> ts.getCodeCompletions(service, fileName, position, result -> {
+            if (result != null && result.entries != null) {
+                Collections.sort(result.entries);
+            }
+            callback.accept(result);
+        }));
+    }
     
     /**
      * Returns additional details about a particular code completion.
@@ -204,6 +216,16 @@ public class CompilationRoot {
             details.kindModifiers = completion.kindModifiers;
         }
         return details;
+    }
+
+    public void getCodeCompletionDetails(String fileName, int position, CompletionInfo.Entry completion, Consumer<CompletionInfo.EntryDetails> callback) {
+        withLanguageService(service -> ts.getCodeCompletionDetails(service, fileName, position, completion, details -> {
+            if (details != null) {
+                details.kind = completion.kind;
+                details.kindModifiers = completion.kindModifiers;
+            }
+            callback.accept(details);
+        }));
     }
     
     /**
@@ -241,6 +263,23 @@ public class CompilationRoot {
         log.log(Level.FINE, "getting overview for \"{0}\"", fileName);
         return ts.getOverview(langService(), fileName, position);
     }
+
+    public void getOverview(String fileName, int position, Consumer<Overview> callback) {
+        log.log(Level.FINE, "getting overview for \"{0}:{1}\"", new Object[] {fileName, position});
+        withLanguageService(service -> ts.getOverview(service, fileName, position, callback));
+    }
+
+    /**
+     * Builds the language service and warms TypeScript's document graph in the
+     * background. The callback is optional.
+     */
+    public void warmUp(String fileName, Consumer<Boolean> callback) {
+        withLanguageService(service -> ts.getDiagnostics(service, fileName, true, false, ignored -> {
+            if (callback != null) {
+                callback.accept(true);
+            }
+        }));
+    }
     
     /**
      * Returns the language service instance for this root, creating it
@@ -252,6 +291,32 @@ public class CompilationRoot {
             langService = ts.createLanguageService(this);
         }
         return langService;
+    }
+
+    private void withLanguageService(Consumer<Object> action) {
+        synchronized (languageServiceActions) {
+            if (langService != null) {
+                action.accept(langService);
+                return;
+            }
+            languageServiceActions.add(action);
+            if (languageServicePending) {
+                return;
+            }
+            languageServicePending = true;
+        }
+        ts.createLanguageService(this, service -> {
+            List<Consumer<Object>> pending;
+            synchronized (languageServiceActions) {
+                langService = service;
+                languageServicePending = false;
+                pending = new ArrayList<>(languageServiceActions);
+                languageServiceActions.clear();
+            }
+            for (Consumer<Object> pendingAction : pending) {
+                pendingAction.accept(service);
+            }
+        });
     }
     
     /**

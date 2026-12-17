@@ -20,7 +20,7 @@ import org.fife.ui.rsyntaxtextarea.parser.ParserNotice;
  * @author Chris Jennings <https://cgjennings.ca/contact>
  * @since 3.4
  */
-final class ErrorStrip extends ErrorStripClone {
+final class ErrorStrip extends org.fife.ui.rsyntaxtextarea.ErrorStrip {
 	/**
 	 * Constructor.
 	 *

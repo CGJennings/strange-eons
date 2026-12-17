@@ -1,6 +1,5 @@
 package ca.cgjennings.apps.arkham.plugins.typescript;
 
-import ca.cgjennings.apps.arkham.BusyDialog;
 import ca.cgjennings.apps.arkham.StrangeEons;
 import ca.cgjennings.apps.arkham.TextEncoding;
 import ca.cgjennings.apps.arkham.plugins.engine.SEScriptEngine;
@@ -12,6 +11,7 @@ import java.io.Reader;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Consumer;
@@ -37,12 +37,14 @@ import org.mozilla.javascript.Context;
  */
 public final class TSLanguageServices {
     private static volatile TSLanguageServices shared;
+    private static volatile boolean waitCursorHeld;
     private final boolean debuggable = StrangeEons.getReleaseType() == StrangeEons.ReleaseType.DEVELOPMENT;
     private volatile boolean hasLoaded;
     private Thread workerThread;
     private BlockingQueue<Request<?>> queue = new LinkedBlockingQueue<>();
     private SEScriptEngine engine;
     private ServiceInterface services;
+    private final List<Consumer<TSLanguageServices>> loadListeners = new CopyOnWriteArrayList<>();
 
     /**
      * Returns the shared default instance.
@@ -53,16 +55,31 @@ public final class TSLanguageServices {
             synchronized (TSLanguageServices.class) {
                 if (shared == null) {
                     if (SwingUtilities.isEventDispatchThread()) {
-                        new BusyDialog( "Starting TypeScript services", () -> {
-                            shared = new TSLanguageServices();
-                        });
-                    } else {
-                        shared = new TSLanguageServices();
+                        showLoadingWaitCursor();
                     }
+                    shared = new TSLanguageServices();
                 }
             }
         }
         return shared;
+    }
+
+    private static void showLoadingWaitCursor() {
+        synchronized (TSLanguageServices.class) {
+            if (!waitCursorHeld) {
+                waitCursorHeld = true;
+                StrangeEons.setWaitCursor(true);
+            }
+        }
+    }
+
+    private static void hideLoadingWaitCursor() {
+        synchronized (TSLanguageServices.class) {
+            if (waitCursorHeld) {
+                waitCursorHeld = false;
+                StrangeEons.setWaitCursor(false);
+            }
+        }
     }
 
     private static void loadServiceLib(SEScriptEngine engine, String libName) throws ScriptException {
@@ -106,15 +123,30 @@ public final class TSLanguageServices {
                 // since otherwise this script fragment will represent the lib in the debugger
                 if (!debuggable) engine.eval("delete exports; delete require");
                 services = engine.getInterface(ServiceInterface.class);
-            } catch (ScriptException ex) {
+            } catch (Throwable ex) {
+                EventQueue.invokeLater(TSLanguageServices::hideLoadingWaitCursor);
+                StrangeEons.log.log(Level.SEVERE, "failed to load TypeScript services", ex);
                 throw new AssertionError("failed to parse library", ex);
             } finally {
                 if (cx != null) {
                     Context.exit();
                 }
             }
-            hasLoaded = true;
+            synchronized (loadListeners) {
+                hasLoaded = true;
+            }
             StrangeEons.log.log(Level.INFO, "services ready, started in {0}ms", System.currentTimeMillis() - start);
+            EventQueue.invokeLater(() -> {
+                hideLoadingWaitCursor();
+                for (Consumer<TSLanguageServices> listener : loadListeners) {
+                    try {
+                        listener.accept(this);
+                    } catch (Throwable t) {
+                        StrangeEons.log.log(Level.SEVERE, "exception in TypeScript load listener", t);
+                    }
+                }
+                loadListeners.clear();
+            });
             
             for (;;) {
                 try {
@@ -137,6 +169,27 @@ public final class TSLanguageServices {
      */
     public boolean isLoaded() {
         return hasLoaded;
+    }
+
+    /**
+     * Runs an action on the event thread as soon as the language engine is loaded.
+     * If it is already loaded, the action is queued immediately.
+     */
+    public void whenLoaded(Consumer<TSLanguageServices> action) {
+        if (action == null) {
+            return;
+        }
+        if (hasLoaded) {
+            EventQueue.invokeLater(() -> action.accept(this));
+        } else {
+            synchronized (loadListeners) {
+                if (hasLoaded) {
+                    EventQueue.invokeLater(() -> action.accept(this));
+                } else {
+                    loadListeners.add(action);
+                }
+            }
+        }
     }
     
     /**
@@ -290,7 +343,14 @@ public final class TSLanguageServices {
      */
     public Object createLanguageService(Object languageServiceHost) {
         return invokeSync(CREATE_SERVICE, languageServiceHost);
-    }    
+    }
+
+    /**
+     * Creates a language service without blocking the caller.
+     */
+    public void createLanguageService(CompilationRoot root, Consumer<Object> callback) {
+        invoke(CREATE_SERVICE, callback, root);
+    }
 
     private static final int CREATE_SERVICE = 6;
     
@@ -356,6 +416,10 @@ public final class TSLanguageServices {
     public CompletionInfo getCodeCompletions(Object languageService, String fileName, int position) {
         return invokeSync(GET_COMPLETIONS, languageService, fileName, position);
     }
+
+    public void getCodeCompletions(Object languageService, String fileName, int position, Consumer<CompletionInfo> callback) {
+        invoke(GET_COMPLETIONS, callback, languageService, fileName, position);
+    }
     
     private static final int GET_COMPLETIONS = 9;
 
@@ -371,6 +435,10 @@ public final class TSLanguageServices {
      */
     public CompletionInfo.EntryDetails getCodeCompletionDetails(Object languageService, String fileName, int position, CompletionInfo.Entry completion) {
         return invokeSync(GET_COMPLETION_DETAILS, languageService, fileName, position, completion);
+    }
+
+    public void getCodeCompletionDetails(Object languageService, String fileName, int position, CompletionInfo.Entry completion, Consumer<CompletionInfo.EntryDetails> callback) {
+        invoke(GET_COMPLETION_DETAILS, callback, languageService, fileName, position, completion);
     }
     
     private static final int GET_COMPLETION_DETAILS = 10;
@@ -407,6 +475,10 @@ public final class TSLanguageServices {
      */
     public Overview getOverview(Object languageService, String fileName, int position) {
         return invokeSync(GET_OVERVIEW, languageService, fileName, position);
+    }
+
+    public void getOverview(Object languageService, String fileName, int position, Consumer<Overview> callback) {
+        invoke(GET_OVERVIEW, callback, languageService, fileName, position);
     }
     
     private static final int GET_OVERVIEW = 12;

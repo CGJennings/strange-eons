@@ -17,6 +17,14 @@ scripts for `useLibrary(...)`, `importClass(...)`, and `importPackage(...)`
 calls and adding inferred library sources and generated `.d.ts` stubs for
 imported Java classes/packages.
 
+Qualified runtime package expressions such as `new java.io.File(...)` are also
+discovered from script text. The bridge asks `JavaTypes` for an ambient
+namespace declaration on demand and therefore falls back to reflection for
+Java SE and classes added by plug-ins. The initial source analysis and
+language-service warmup run in the background when a script editor opens;
+completion, hover, and completion-description requests are cached
+asynchronously so they do not block Swing's event thread.
+
 The authored library definitions under
 `src/main/resources/resources/libraries/typescript` originated in the
 Strange Eons documentation project (`script-lib-types`). They are loaded as

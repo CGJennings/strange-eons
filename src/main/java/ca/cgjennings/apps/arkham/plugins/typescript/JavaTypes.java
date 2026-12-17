@@ -1,6 +1,7 @@
 package ca.cgjennings.apps.arkham.plugins.typescript;
 
 import ca.cgjennings.apps.arkham.StrangeEons;
+import ca.cgjennings.apps.arkham.project.ProjectUtilities;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
@@ -25,6 +26,7 @@ import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.logging.Level;
@@ -99,6 +101,16 @@ public class JavaTypes {
                 return cached.value;
             }
 
+            String generated = getGeneratedClassTypes(importName);
+            if (generated != null) {
+                CacheEntry entry = new CacheEntry();
+                entry.time = now;
+                entry.value = generated;
+                cache.put(importName, entry);
+                scheduleCacheFlush();
+                return generated;
+            }
+
             Class<?> klass;
             try {
                 klass = resolveClass(importName);
@@ -122,6 +134,58 @@ public class JavaTypes {
     }
 
     /**
+     * Returns a declaration for a qualified script reference such as
+     * {@code java.io.File} or {@code arkham.StrangeEons}. The declaration
+     * preserves the namespace chain so Rhino's package-object syntax can be
+     * used directly.
+     */
+    public static String getTypeScriptNamespaceInfo(String className) {
+        synchronized (JavaTypes.class) {
+            String scriptName = className.trim();
+            String normalized = normalizeScriptClassName(scriptName);
+            String cacheKey = "namespace:" + scriptName;
+            if (cache == null) {
+                cache = new HashMap<>();
+            }
+            CacheEntry cached = cache.get(cacheKey);
+            if (cached != null) {
+                cached.time = System.currentTimeMillis();
+                return cached.value;
+            }
+
+            try {
+                Class<?> klass = resolveClass(normalized);
+                String[] parts = scriptName.split("\\.");
+                if (parts.length < 2) {
+                    return null;
+                }
+
+                String declaration = getGeneratedClassDeclaration(normalized);
+                if (declaration == null) {
+                    declaration = define(klass).replaceFirst("^declare\\s+class", "class");
+                }
+                StringBuilder out = new StringBuilder(declaration.length() + 64);
+                for (int i = 0; i < parts.length - 1; ++i) {
+                    out.append("declare namespace ").append(parts[i]).append(" {\n");
+                }
+                out.append(declaration);
+                for (int i = 0; i < parts.length - 1; ++i) {
+                    out.append("}\n");
+                }
+
+                CacheEntry entry = new CacheEntry();
+                entry.time = System.currentTimeMillis();
+                entry.value = out.toString();
+                cache.put(cacheKey, entry);
+                scheduleCacheFlush();
+                return entry.value;
+            } catch (ClassNotFoundException ex) {
+                return null;
+            }
+        }
+    }
+
+    /**
      * Given a package import like "java.io" or "arkham.project", returns a
      * {@code .d.ts} definition file for top-level public classes in that package.
      * 
@@ -140,6 +204,16 @@ public class JavaTypes {
             if (cached != null) {
                 cached.time = now;
                 return cached.value;
+            }
+
+            String generated = getGeneratedPackageTypes(importName);
+            if (generated != null) {
+                CacheEntry entry = new CacheEntry();
+                entry.time = now;
+                entry.value = generated;
+                cache.put(cacheKey, entry);
+                scheduleCacheFlush();
+                return generated;
             }
 
             try {
@@ -182,6 +256,136 @@ public class JavaTypes {
                 return null;
             }
         }
+    }
+
+    private static String getGeneratedClassTypes(String className) {
+        int slash = className.lastIndexOf('.');
+        String packageName = slash < 0 ? "" : className.substring(0, slash);
+        return getGeneratedPackageTypes(packageName);
+    }
+
+    private static String getGeneratedPackageTypes(String packageName) {
+        String resource = "libraries/typescript/java/"
+                + packageName.replace('.', '/') + ".d.ts";
+        try {
+            String generated = ProjectUtilities.getResourceText(resource);
+            return generated == null || generated.isBlank() ? null : generated;
+        } catch (IOException ex) {
+            return null;
+        }
+    }
+
+    private static String getGeneratedClassDeclaration(String className) {
+        int slash = className.lastIndexOf('.');
+        String packageName = slash < 0 ? "" : className.substring(0, slash);
+        String simpleName = slash < 0 ? className : className.substring(slash + 1);
+        String packageTypes = getGeneratedPackageTypes(packageName);
+        if (packageTypes == null) {
+            return null;
+        }
+
+        int declaration = findDeclarationStart(packageTypes, simpleName);
+        if (declaration < 0) {
+            return null;
+        }
+        int segmentStart = declaration;
+        int lineStart = packageTypes.lastIndexOf('\n', declaration - 1) + 1;
+        int commentStart = packageTypes.lastIndexOf("/**", declaration);
+        if (commentStart >= 0 && commentStart >= lineStart - 1) {
+            segmentStart = commentStart;
+        } else {
+            int previousDeclare = Math.max(
+                    packageTypes.lastIndexOf("\ndeclare class ", declaration),
+                    packageTypes.lastIndexOf("\ndeclare interface ", declaration));
+            int previousComment = packageTypes.lastIndexOf("/**", declaration);
+            if (previousComment > previousDeclare) {
+                segmentStart = previousComment;
+            }
+        }
+
+        int brace = packageTypes.indexOf('{', declaration);
+        if (brace < 0) {
+            return null;
+        }
+        int depth = 0;
+        boolean inLineComment = false;
+        boolean inBlockComment = false;
+        boolean inString = false;
+        char stringQuote = 0;
+        int end = -1;
+        for (int i = brace; i < packageTypes.length(); ++i) {
+            char c = packageTypes.charAt(i);
+            char n = i + 1 < packageTypes.length() ? packageTypes.charAt(i + 1) : 0;
+            if (inLineComment) {
+                if (c == '\n') inLineComment = false;
+                continue;
+            }
+            if (inBlockComment) {
+                if (c == '*' && n == '/') {
+                    inBlockComment = false;
+                    ++i;
+                }
+                continue;
+            }
+            if (inString) {
+                if (c == '\\') {
+                    ++i;
+                } else if (c == stringQuote) {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '/' && n == '/') {
+                inLineComment = true;
+                ++i;
+            } else if (c == '/' && n == '*') {
+                inBlockComment = true;
+                ++i;
+            } else if (c == '"' || c == '\'') {
+                inString = true;
+                stringQuote = c;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}') {
+                --depth;
+                if (depth == 0) {
+                    end = i + 1;
+                    break;
+                }
+            }
+        }
+        if (end < 0) {
+            return null;
+        }
+
+        String declarationText = packageTypes.substring(segmentStart, end);
+        declarationText = declarationText.replaceFirst(
+                "(?m)^declare\\s+(class|interface)\\s+" + Pattern.quote(simpleName) + "\\b",
+                "$1 " + simpleName);
+        return declarationText.trim();
+    }
+
+    private static int findDeclarationStart(String packageTypes, String simpleName) {
+        String[] prefixes = {
+            "declare class " + simpleName,
+            "declare interface " + simpleName
+        };
+        int first = -1;
+        for (String prefix : prefixes) {
+            int index = packageTypes.indexOf(prefix);
+            if (index >= 0 && (first < 0 || index < first)) {
+                int afterIndex = index + prefix.length();
+                if (afterIndex >= packageTypes.length()) {
+                    first = index;
+                } else {
+                    char after = packageTypes.charAt(afterIndex);
+                    if (after == ' ' || after == '{' || after == '<') {
+                        first = index;
+                    }
+                }
+            }
+        }
+        return first;
     }
 
     public static String normalizeScriptClassName(String importName) {
