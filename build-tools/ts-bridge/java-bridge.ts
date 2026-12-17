@@ -17,6 +17,7 @@ importClass(arkham.plugins.typescript.CodeAction);
 importClass(arkham.plugins.typescript.FileTextChanges);
 importClass(arkham.plugins.typescript.NavigationTree);
 importClass(arkham.plugins.typescript.Overview);
+importClass(arkham.plugins.typescript.SignatureHelp);
 importClass(arkham.plugins.typescript.JavaTypes);
 importClass(java.util.ArrayList);
 
@@ -401,6 +402,39 @@ export function getOverview(service: ts.LanguageService, fileName: string | Java
         }
     }
     return overview;
+}
+
+/** Returns signature help for a call or new-expression at the position. */
+export function getSignatureHelp(service: ts.LanguageService, fileName: string | JavaString, position: number) {
+    const items = service.getSignatureHelpItems(String(fileName), position, undefined);
+    if (items == null) return null;
+
+    const javaHelp = new SignatureHelp();
+    javaHelp.selectedItem = items.selectedItemIndex;
+    javaHelp.activeParameter = items.argumentIndex;
+    javaHelp.items = new ArrayList(items.items.length);
+    for (let i = 0; i < items.items.length; ++i) {
+        const item = items.items[i];
+        const javaSignature = new SignatureHelp.Signature();
+        javaSignature.prefix = mergeDocParts(item.prefixDisplayParts);
+        javaSignature.suffix = mergeDocParts(item.suffixDisplayParts);
+        javaSignature.separator = mergeDocParts(item.separatorDisplayParts);
+        javaSignature.display = javaSignature.prefix + javaSignature.separator + javaSignature.suffix;
+        javaSignature.documentation = mergeDocParts(item.documentation);
+        javaSignature.parameters = new ArrayList(item.parameters.length);
+        for (let p = 0; p < item.parameters.length; ++p) {
+            const parameter = item.parameters[p];
+            const javaParameter = new SignatureHelp.Parameter();
+            javaParameter.name = mergeDocParts(parameter.displayParts);
+            javaParameter.display = mergeDocParts(parameter.displayParts);
+            javaParameter.documentation = mergeDocParts(parameter.documentation);
+            javaParameter.isRest = parameter.isOptional !== true && parameter.displayParts
+                && parameter.displayParts.some(part => part.text.indexOf("...") >= 0);
+            javaSignature.parameters.add(javaParameter);
+        }
+        javaHelp.items.add(javaSignature);
+    }
+    return javaHelp;
 }
 
 function convertDocTag(tag) {

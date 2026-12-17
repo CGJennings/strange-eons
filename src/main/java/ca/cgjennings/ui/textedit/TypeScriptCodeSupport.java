@@ -6,14 +6,17 @@ import ca.cgjennings.apps.arkham.plugins.ScriptMonkey;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompilationFactory;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompilationRoot;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompletionInfo;
+import ca.cgjennings.apps.arkham.plugins.typescript.CodeAction;
 import ca.cgjennings.apps.arkham.plugins.typescript.Diagnostic;
 import ca.cgjennings.apps.arkham.plugins.typescript.EditableSourceUnit;
 import ca.cgjennings.apps.arkham.plugins.typescript.JavaTypes;
 import ca.cgjennings.apps.arkham.plugins.typescript.NavigationTree;
 import ca.cgjennings.apps.arkham.plugins.typescript.Overview;
+import ca.cgjennings.apps.arkham.plugins.typescript.SignatureHelp;
 import ca.cgjennings.apps.arkham.plugins.typescript.SourceUnit;
 import ca.cgjennings.apps.arkham.plugins.typescript.TSLanguageServices;
 import ca.cgjennings.apps.arkham.project.ProjectUtilities;
+import ca.cgjennings.text.EscapeUtil;
 import ca.cgjennings.text.MarkdownTransformer;
 import ca.cgjennings.ui.IconProvider;
 import static ca.cgjennings.ui.textedit.NavigationPoint.*;
@@ -36,6 +39,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.swing.Icon;
 import javax.swing.SwingWorker;
+import javax.swing.event.HyperlinkEvent;
 import javax.swing.text.BadLocationException;
 import javax.swing.text.Document;
 import javax.swing.text.Element;
@@ -43,11 +47,17 @@ import javax.swing.text.JTextComponent;
 import javax.swing.text.Segment;
 import org.fife.ui.autocomplete.AutoCompletion;
 import org.fife.ui.autocomplete.Completion;
+import org.fife.ui.autocomplete.DescWindowCallback;
 import org.fife.ui.autocomplete.DescWindowVisibility;
+import org.fife.ui.autocomplete.ExternalURLHandler;
 import org.fife.ui.autocomplete.CompletionProvider;
 import org.fife.ui.autocomplete.CompletionProviderBase;
 import org.fife.ui.autocomplete.ParameterizedCompletion;
+import org.fife.ui.autocomplete.ParameterizedCompletionInsertionInfo;
+import org.fife.ui.autocomplete.ParameterChoicesProvider;
 import org.fife.ui.rsyntaxtextarea.RSyntaxDocument;
+import org.fife.ui.rsyntaxtextarea.Token;
+import org.fife.ui.rsyntaxtextarea.TokenTypes;
 import org.fife.ui.rsyntaxtextarea.parser.AbstractParser;
 import org.fife.ui.rsyntaxtextarea.parser.DefaultParseResult;
 import org.fife.ui.rsyntaxtextarea.parser.DefaultParserNotice;
@@ -102,6 +112,18 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         ac.setAutoActivationEnabled(true);
         ac.setAutoActivationDelay(800);
         ac.setAutoCompleteSingleChoices(true);
+        ac.setParameterAssistanceEnabled(true);
+        ac.setExternalURLHandler(new ExternalURLHandler() {
+            @Override
+            public void urlClicked(HyperlinkEvent event, Completion completion, DescWindowCallback callback) {
+                if (event.getEventType() != HyperlinkEvent.EventType.ACTIVATED
+                        || !(completion instanceof TSCompletion)) {
+                    return;
+                }
+                TSCompletion tsCompletion = (TSCompletion) completion;
+                tsCompletion.applyCodeAction(event.getDescription());
+            }
+        });
         ac.install(editor.getTextArea());
         
         editor.getTextArea().setToolTipSupplier(new TSToolTips());
@@ -144,6 +166,7 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         root = CompilationFactory.forFile(file);
         fileName = root.getSuggestedIdentifier(file);
         completionDetails.clear();
+        hoverCache.clear();
         clearAuxiliaryUnits(previousRoot);
         lastAnalyzedSource = null;
         if (root != null && root.get(fileName) == null) {
@@ -167,12 +190,11 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     private String fileName;
     private CompilationRoot root;
     private AutoCompletion ac;
-    private long overviewKey = -1L;
-    private long overviewRequestKey = -1L;
-    private Overview cachedOverview;
+    private final Map<Long, Overview> hoverCache = new HashMap<>();
     private String completionKey;
     private String completionRequestKey;
     private CompletionInfo cachedCompletionInfo;
+    private final Map<String, SignatureHelp> signatureHelpCache = new HashMap<>();
     private volatile boolean warmUpInProgress;
     private String lastAnalyzedSource;
     private final Map<String, SourceUnit> auxiliaryUnits = new HashMap<>();
@@ -185,6 +207,12 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     private static final Pattern TOP_LEVEL_CLOSE_PATTERN = Pattern.compile("(?m)^}\\s*$");
     private static final Pattern JAVA_OBJECT_ALIAS_PATTERN = Pattern.compile("(?m)^\\s*type\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*JavaObject<\"([^\"]+)\">;\\s*");
     private static final Pattern JAVA_CLASS_REFERENCE_PATTERN = Pattern.compile("\\b(?:java|javax|arkham|resources|gamedata|ca)(?:\\.[A-Za-z_$][\\w$]*){1,}");
+    private static final Pattern LIBRARY_CALL_ARGUMENT_PATTERN = Pattern.compile("\\b(?:useLibrary|require)\\s*\\(\\s*(['\"])([^'\"\\r\\n]*)$");
+    private static final Pattern USE_LIBRARY_PARAMETER_PATTERN = Pattern.compile("\\buseLibrary\\s*\\(\\s*(['\"]?)[^'\"\\r\\n]*$");
+    private static final Pattern JAVA_COMPLETION_PREFIX_PATTERN =
+            Pattern.compile("([A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*\\.?$)");
+    private static final Pattern JAVA_TYPED_REFERENCE_PATTERN =
+            Pattern.compile("Java(?:Object|Class|Package)<\"([^\"]+)\">");
 
     private synchronized void updateSourceContext(String sourceText) {
         if (root == null || fileName == null) {
@@ -513,20 +541,23 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         public String getToolTipText(RTextArea textArea, MouseEvent mouseEvent) {
             int offset = textArea.viewToModel2D(mouseEvent.getPoint());
             String text = textArea.getText();
-            if (root == null || !TSLanguageServices.getShared().isLoaded()) {
+            if (root == null || !TSLanguageServices.getShared().isLoaded() || warmUpInProgress) {
                 return null;
             }
             long key = (((long) text.hashCode()) << 32) | (offset & 0xffffffffL);
-            if (key == overviewKey) {
-                return cachedOverview == null ? null : cachedOverview.toMarkup(markdown, styleTag);
+            Overview cached = hoverCache.get(key);
+            if (cached != null && !cached.isEmpty()) {
+                return cached.toMarkup(markdown, styleTag);
             }
-            if (key != overviewRequestKey) {
-                overviewRequestKey = key;
-                updateSourceContext(text);
-                root.getOverview(fileName, offset, overview -> {
-                    overviewKey = key;
-                    cachedOverview = overview;
-                });
+            updateSourceContext(text);
+            Overview overview = root.getOverview(fileName, offset);
+            if (overview != null && !overview.isEmpty()) {
+                prettifyOverviewDisplay(overview);
+                if (hoverCache.size() >= 64) {
+                    hoverCache.clear();
+                }
+                hoverCache.put(key, overview);
+                return overview.toMarkup(markdown, styleTag);
             }
             return null;
         }
@@ -584,12 +615,70 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     private class TSCompletionProvider extends CompletionProviderBase {
 
         public TSCompletionProvider() {
-            setAutoActivationRules(true, ".");
+            setAutoActivationRules(true, ".@");
+            setParameterizedCompletionParams('(', ", ", ')');
+            setParameterChoicesProvider((textComponent, parameter) -> {
+                if (parameter == null || !"libraryName".equals(parameter.getName())) {
+                    return Collections.emptyList();
+                }
+                String text = textComponent.getText();
+                int caret = textComponent.getCaretPosition();
+                Matcher libraryCall = LIBRARY_CALL_ARGUMENT_PATTERN.matcher(text.substring(0, caret));
+                if (!libraryCall.find()) {
+                    return Collections.emptyList();
+                }
+                String prefix = libraryCall.group(2);
+                List<Completion> choices = new ArrayList<>();
+                for (String libraryName : ScriptMonkey.getLibraryNames()) {
+                    if (!libraryName.equalsIgnoreCase("common")
+                            && libraryName.toLowerCase().startsWith(prefix.toLowerCase())) {
+                        choices.add(new LibraryCompletion(this, libraryName, prefix, false));
+                    }
+                }
+                for (String scriptIdentifier : ScriptMonkey.getProjectScriptIdentifiers()) {
+                    if (scriptIdentifier.toLowerCase().startsWith(prefix.toLowerCase())) {
+                        choices.add(new LibraryCompletion(this, scriptIdentifier, prefix, false));
+                    }
+                }
+                return choices;
+            });
         }
 
         @Override
         public List<Completion> getCompletions(JTextComponent comp) {
             return getCompletionsImpl(comp);
+        }
+
+        @Override
+        public boolean isAutoActivateOkay(JTextComponent textComponent, int typedCharacter) {
+            if (textComponent == null || !(textComponent.getDocument() instanceof RSyntaxDocument)) {
+                return super.isAutoActivateOkay(textComponent, typedCharacter);
+            }
+            RSyntaxDocument document = (RSyntaxDocument) textComponent.getDocument();
+            int caret = textComponent.getCaretPosition();
+            if (caret <= 0) {
+                return false;
+            }
+            int line = document.getDefaultRootElement().getElementIndex(caret);
+            int lineStart = document.getDefaultRootElement().getElement(line).getStartOffset();
+            Token token = document.getTokenListForLine(line);
+            int offset = caret - lineStart;
+            while (token != null) {
+                if (token.containsPosition(offset)) {
+                    int type = token.getType();
+                    if (token.isComment()
+                            || type == TokenTypes.LITERAL_STRING_DOUBLE_QUOTE
+                            || type == TokenTypes.LITERAL_CHAR
+                            || type == TokenTypes.LITERAL_BACKQUOTE
+                            || type == TokenTypes.ERROR_STRING_DOUBLE
+                            || type == TokenTypes.REGEX) {
+                        return false;
+                    }
+                    break;
+                }
+                token = token.getNextToken();
+            }
+            return super.isAutoActivateOkay(textComponent, typedCharacter);
         }
 
         @Override
@@ -606,7 +695,51 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
             
             final String prefix = getAlreadyEnteredText(jtc);
             final int caret = jtc.getCaretPosition();
-            
+
+            Matcher libraryCall = LIBRARY_CALL_ARGUMENT_PATTERN.matcher(text.substring(0, caret));
+            if (libraryCall.find()) {
+                String libraryPrefix = libraryCall.group(2);
+                List<Completion> libraryResults = new ArrayList<>();
+                for (String libraryName : ScriptMonkey.getLibraryNames()) {
+                    if (!libraryName.equalsIgnoreCase("common")
+                            && libraryName.startsWith(libraryPrefix)) {
+                        libraryResults.add(new LibraryCompletion(this, libraryName, libraryPrefix, false));
+                    }
+                }
+                for (String scriptIdentifier : ScriptMonkey.getProjectScriptIdentifiers()) {
+                    if (scriptIdentifier.startsWith(libraryPrefix)) {
+                        libraryResults.add(new LibraryCompletion(this, scriptIdentifier, libraryPrefix, false));
+                    }
+                }
+                if (libraryPrefix.isEmpty() || "res://".startsWith(libraryPrefix)) {
+                    libraryResults.add(new LibraryCompletion(this, "res://", libraryPrefix, false));
+                }
+                if (libraryPrefix.isEmpty() || "project://".startsWith(libraryPrefix)) {
+                    libraryResults.add(new LibraryCompletion(this, "project://", libraryPrefix, false));
+                }
+                if (!libraryResults.isEmpty()) {
+                    return libraryResults;
+                }
+            }
+
+            Matcher javaPrefix = JAVA_COMPLETION_PREFIX_PATTERN.matcher(text.substring(0, caret));
+            if (javaPrefix.find()) {
+                String qualifiedPrefix = javaPrefix.group(1);
+                if (qualifiedPrefix.startsWith("java.")
+                        || qualifiedPrefix.startsWith("javax.")
+                        || qualifiedPrefix.startsWith("arkham.")
+                        || qualifiedPrefix.startsWith("ca.")
+                        || qualifiedPrefix.startsWith("resources.")
+                        || qualifiedPrefix.startsWith("gamedata.")) {
+                    List<Completion> javaResults = new ArrayList<>();
+                    javaResults.addAll(getJavaPackageCompletions(qualifiedPrefix));
+                    javaResults.addAll(getJavaClassCompletions(qualifiedPrefix));
+                    if (!javaResults.isEmpty()) {
+                        return javaResults;
+                    }
+                }
+            }
+
             String requestKey = prefix + '\0' + caret + '\0' + text.hashCode();
             CompletionInfo info = null;
             if (requestKey.equals(completionKey)) {
@@ -620,15 +753,23 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                     completionKey = requestKey;
                     cachedCompletionInfo = result;
                     completionRequestKey = null;
-                    if (result != null) {
+                    if (result != null && ac != null && !ac.isPopupVisible()) {
                         ac.doCompletion();
                     }
                 });
             }
-            if (info == null) {
-                return Collections.emptyList();
+            List<Completion> results = new ArrayList<>();
+            if (!prefix.isEmpty() && prefix.indexOf('.') < 0) {
+                for (String libraryName : ScriptMonkey.getLibraryNames()) {
+                    if (!libraryName.equalsIgnoreCase("common")
+                            && libraryName.toLowerCase().startsWith(prefix.toLowerCase())) {
+                        results.add(new LibraryCompletion(this, libraryName, prefix, true));
+                    }
+                }
             }
-            List<Completion> results = new ArrayList<>(info.entries.size());
+            if (info == null) {
+                return results;
+            }
             for (CompletionInfo.Entry entry : info.entries) {
                 if (entry.getTextToInsert().startsWith(prefix)) {
                     TSCompletion tc = createTSCompletion(entry, this, fileName, caret, prefix);
@@ -638,6 +779,35 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                 }
             }
             return results;
+        }
+
+        private List<Completion> getJavaPackageCompletions(String qualifiedPrefix) {
+            List<Completion> javaResults = new ArrayList<>();
+            for (String packageName : JavaTypes.getJavaPackageSuggestions(qualifiedPrefix)) {
+                if (packageName.toLowerCase().startsWith(qualifiedPrefix.toLowerCase())) {
+                    javaResults.add(new JavaCompletion(this, packageName, qualifiedPrefix));
+                }
+            }
+            return javaResults;
+        }
+
+        private List<Completion> getJavaClassCompletions(String qualifiedPrefix) {
+            List<Completion> javaResults = new ArrayList<>();
+            for (String className : JavaTypes.getJavaClassSuggestions(qualifiedPrefix)) {
+                if (className.toLowerCase().startsWith(qualifiedPrefix.toLowerCase())) {
+                    javaResults.add(new JavaCompletion(this, className, qualifiedPrefix));
+                }
+            }
+            return javaResults;
+        }
+
+        private boolean isJavaQualifiedPrefix(String qualifiedPrefix) {
+            return qualifiedPrefix.startsWith("java.")
+                    || qualifiedPrefix.startsWith("javax.")
+                    || qualifiedPrefix.startsWith("arkham.")
+                    || qualifiedPrefix.startsWith("ca.")
+                    || qualifiedPrefix.startsWith("resources.")
+                    || qualifiedPrefix.startsWith("gamedata.");
         }
 
         @Override
@@ -670,18 +840,361 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         }
         private Segment seg = new Segment();
 
+        private String getAlreadyEnteredText(String text, int offset) {
+            if (text == null || offset < 0) {
+                return EMPTY_STRING;
+            }
+            int end = Math.min(offset, text.length());
+            int start = end - 1;
+            while (start >= 0 && isValidChar(text.charAt(start))) {
+                --start;
+            }
+            ++start;
+            return start == end ? EMPTY_STRING : text.substring(start, end);
+        }
+
         private boolean isValidChar(char ch) {
             return Character.isJavaIdentifierPart(ch) || ch == '@';
         }
 
         @Override
         public List<Completion> getCompletionsAt(JTextComponent jtc, Point point) {
-            return Collections.emptyList();
+            if (!(jtc instanceof RTextArea) || root == null || fileName == null
+                    || !TSLanguageServices.getShared().isLoaded()
+                    || warmUpInProgress) {
+                return Collections.emptyList();
+            }
+            RTextArea textArea = (RTextArea) jtc;
+            int offset = textArea.viewToModel2D(point);
+            if (offset < 0 || offset > textArea.getDocument().getLength()) {
+                return Collections.emptyList();
+            }
+
+            String text = jtc.getText();
+            updateSourceContext(text);
+            String prefix = getAlreadyEnteredText(text, offset);
+            String requestKey = prefix + '\0' + offset + '\0' + text.hashCode();
+            CompletionInfo info = null;
+            if (requestKey.equals(completionKey)) {
+                info = cachedCompletionInfo;
+            } else if (!requestKey.equals(completionRequestKey)) {
+                completionRequestKey = requestKey;
+                root.getCodeCompletions(fileName, offset, result -> {
+                    if (!requestKey.equals(completionRequestKey)) {
+                        return;
+                    }
+                    completionKey = requestKey;
+                    cachedCompletionInfo = result;
+                    completionRequestKey = null;
+                    if (result != null && ac != null && !ac.isPopupVisible()) {
+                        ac.doCompletion();
+                    }
+                });
+            }
+
+            List<Completion> results = new ArrayList<>();
+            String beforeOffset = text.substring(0, offset);
+            Matcher libraryCall = LIBRARY_CALL_ARGUMENT_PATTERN.matcher(beforeOffset);
+            if (libraryCall.find()) {
+                String libraryPrefix = libraryCall.group(2);
+                for (String libraryName : ScriptMonkey.getLibraryNames()) {
+                    if (!libraryName.equalsIgnoreCase("common")
+                            && libraryName.startsWith(libraryPrefix)) {
+                        results.add(new LibraryCompletion(this, libraryName, libraryPrefix, false));
+                    }
+                }
+                for (String scriptIdentifier : ScriptMonkey.getProjectScriptIdentifiers()) {
+                    if (scriptIdentifier.startsWith(libraryPrefix)) {
+                        results.add(new LibraryCompletion(this, scriptIdentifier, libraryPrefix, false));
+                    }
+                }
+                if (libraryPrefix.isEmpty() || "res://".startsWith(libraryPrefix)) {
+                    results.add(new LibraryCompletion(this, "res://", libraryPrefix, false));
+                }
+                if (libraryPrefix.isEmpty() || "project://".startsWith(libraryPrefix)) {
+                    results.add(new LibraryCompletion(this, "project://", libraryPrefix, false));
+                }
+            }
+
+            Matcher javaPrefix = JAVA_COMPLETION_PREFIX_PATTERN.matcher(beforeOffset);
+            if (javaPrefix.find()) {
+                String qualifiedPrefix = javaPrefix.group(1);
+                if (isJavaQualifiedPrefix(qualifiedPrefix)) {
+                    results.addAll(getJavaPackageCompletions(qualifiedPrefix));
+                    results.addAll(getJavaClassCompletions(qualifiedPrefix));
+                }
+            }
+
+            if (info != null) {
+                for (CompletionInfo.Entry entry : info.entries) {
+                    if (entry.getTextToInsert().startsWith(prefix)) {
+                        TSCompletion completion =
+                                createTSCompletion(entry, this, fileName, offset, prefix);
+                        if (completion != null) {
+                            results.add(completion);
+                        }
+                    }
+                }
+            }
+            return results;
         }
 
         @Override
         public List<ParameterizedCompletion> getParameterizedCompletions(JTextComponent jtc) {
-            return Collections.emptyList();
+            String beforeCaret = jtc.getText().substring(0, jtc.getCaretPosition());
+            if (USE_LIBRARY_PARAMETER_PATTERN.matcher(beforeCaret).find()) {
+                List<ParameterizedCompletion> useLibrary = new ArrayList<>(1);
+                useLibrary.add(new UseLibraryParameterCompletion(this));
+                return useLibrary;
+            }
+            if (root == null || fileName == null || !TSLanguageServices.getShared().isLoaded()) {
+                return Collections.emptyList();
+            }
+            int caret = jtc.getCaretPosition();
+            String signatureKey = fileName + '\0' + caret;
+            String text = jtc.getText();
+            updateSourceContext(text);
+            root.getSignatureHelp(fileName, caret, help -> {
+                if (help != null) {
+                    signatureHelpCache.put(signatureKey, help);
+                }
+            });
+            CompletionInfo info = cachedCompletionInfo;
+            if (info == null) {
+                return Collections.emptyList();
+            }
+            List<ParameterizedCompletion> results = new ArrayList<>();
+            for (CompletionInfo.Entry entry : info.entries) {
+                if ("method".equals(entry.kind) || "function".equals(entry.kind) || "constructor".equals(entry.kind)) {
+                    TSCompletion completion = createTSCompletion(entry, this, fileName, jtc.getCaretPosition(), "");
+                    if (completion != null) {
+                        results.add(completion);
+                    }
+                }
+            }
+            return results;
+        }
+    }
+
+    private class JavaCompletion implements Completion, IconProvider {
+        private final CompletionProvider provider;
+        private final String name;
+        private final String prefix;
+
+        JavaCompletion(CompletionProvider provider, String name, String prefix) {
+            this.provider = provider;
+            this.name = name;
+            this.prefix = prefix;
+        }
+
+        @Override
+        public int compareTo(Completion rhs) {
+            return 0;
+        }
+
+        @Override
+        public String getAlreadyEntered(JTextComponent jtc) {
+            return prefix;
+        }
+
+        @Override
+        public Icon getIcon() {
+            return ICON_CLASS;
+        }
+
+        @Override
+        public String getInputText() {
+            return name;
+        }
+
+        @Override
+        public CompletionProvider getProvider() {
+            return provider;
+        }
+
+        @Override
+        public int getRelevance() {
+            return 2;
+        }
+
+        @Override
+        public String getReplacementText() {
+            return name;
+        }
+
+        @Override
+        public String getSummary() {
+            return "Java package or class: <code>" + EscapeUtil.escapeHtml(name) + "</code>";
+        }
+
+        @Override
+        public String getToolTipText() {
+            return getSummary();
+        }
+    }
+
+    private class LibraryCompletion implements Completion, IconProvider {
+        private final CompletionProvider provider;
+        private final String libraryName;
+        private final String prefix;
+        private final boolean insertUseLibraryStatement;
+
+        LibraryCompletion(CompletionProvider provider, String libraryName, String prefix, boolean insertUseLibraryStatement) {
+            this.provider = provider;
+            this.libraryName = libraryName;
+            this.prefix = prefix;
+            this.insertUseLibraryStatement = insertUseLibraryStatement;
+        }
+
+        @Override
+        public int compareTo(Completion rhs) {
+            return 0;
+        }
+
+        @Override
+        public String getAlreadyEntered(JTextComponent jtc) {
+            return prefix;
+        }
+
+        @Override
+        public Icon getIcon() {
+            return ICON_MODULE;
+        }
+
+        @Override
+        public String getInputText() {
+            return libraryName;
+        }
+
+        @Override
+        public CompletionProvider getProvider() {
+            return provider;
+        }
+
+        @Override
+        public int getRelevance() {
+            return 1;
+        }
+
+        @Override
+        public String getReplacementText() {
+            return insertUseLibraryStatement
+                    ? "useLibrary(\"" + libraryName + "\");"
+                    : libraryName;
+        }
+
+        @Override
+        public String getSummary() {
+            if (insertUseLibraryStatement) {
+                return "Load the <code>" + EscapeUtil.escapeHtml(libraryName)
+                        + "</code> script library with <code>useLibrary</code>.";
+            }
+            if (libraryName.startsWith("res://")) {
+                return "Load a plugin resource script with <code>useLibrary(\""
+                        + EscapeUtil.escapeHtml(libraryName) + "\")</code>.";
+            }
+            if (libraryName.startsWith("project://")) {
+                return "Load a script from the open project with <code>useLibrary(\""
+                        + EscapeUtil.escapeHtml(libraryName) + "\")</code>.";
+            }
+            return "Standard script library <code>"
+                    + EscapeUtil.escapeHtml(libraryName)
+                    + "</code>. Loaded with <code>useLibrary</code>.";
+        }
+
+        @Override
+        public String getToolTipText() {
+            return getSummary();
+        }
+
+        @Override
+        public String toString() {
+            return libraryName;
+        }
+    }
+
+    private class UseLibraryParameterCompletion implements Completion, ParameterizedCompletion {
+        private final CompletionProvider provider;
+
+        UseLibraryParameterCompletion(CompletionProvider provider) {
+            this.provider = provider;
+        }
+
+        @Override
+        public int compareTo(Completion rhs) {
+            return 0;
+        }
+
+        @Override
+        public String getAlreadyEntered(JTextComponent jtc) {
+            return "";
+        }
+
+        @Override
+        public Icon getIcon() {
+            return ICON_MODULE;
+        }
+
+        @Override
+        public String getInputText() {
+            return "useLibrary";
+        }
+
+        @Override
+        public CompletionProvider getProvider() {
+            return provider;
+        }
+
+        @Override
+        public int getRelevance() {
+            return 1;
+        }
+
+        @Override
+        public String getReplacementText() {
+            return "useLibrary";
+        }
+
+        @Override
+        public String getSummary() {
+            return "Loads a standard script library or a script resource.";
+        }
+
+        @Override
+        public String getToolTipText() {
+            return getSummary();
+        }
+
+        @Override
+        public String getDefinitionString() {
+            return "useLibrary(libraryName: string): void";
+        }
+
+        @Override
+        public ParameterizedCompletion.Parameter getParam(int index) {
+            if (index != 0) {
+                return null;
+            }
+            ParameterizedCompletion.Parameter parameter =
+                    new ParameterizedCompletion.Parameter("string", "libraryName");
+            parameter.setDescription(
+                    "Standard library name, res:// plugin resource, or project:// script URL.");
+            return parameter;
+        }
+
+        @Override
+        public int getParamCount() {
+            return 1;
+        }
+
+        @Override
+        public boolean getShowParameterToolTip() {
+            return true;
+        }
+
+        @Override
+        public ParameterizedCompletionInsertionInfo getInsertionInfo(JTextComponent jtc, boolean replaceTabs) {
+            return new ParameterizedCompletionInsertionInfo();
         }
     }
 
@@ -711,7 +1224,7 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     /**
      * Base class for TypeScript completions.
      */
-    private class TSCompletion implements Completion, IconProvider, SecondaryTextProvider {
+    private class TSCompletion implements Completion, IconProvider, SecondaryTextProvider, ParameterizedCompletion {
 
         private CompletionProvider provider;
         private CompletionInfo.Entry source;
@@ -722,6 +1235,22 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         private boolean detailsRequested;
 
         public TSCompletion() {
+        }
+
+        private void applyCodeAction(String description) {
+            if (description == null || !description.startsWith("se-action:")
+                    || details == null || details.actions == null) {
+                return;
+            }
+            try {
+                int index = Integer.parseInt(description.substring("se-action:".length()));
+                if (index < 0 || index >= details.actions.size()) {
+                    return;
+                }
+                details.actions.get(index).apply(editor);
+            } catch (NumberFormatException ex) {
+                StrangeEons.log.log(Level.WARNING, "invalid code action link", ex);
+            }
         }
 
         @Override
@@ -761,26 +1290,186 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         }
 
         @Override
+        public String getDefinitionString() {
+            if (details != null && details.display != null) {
+                return prettifyJavaTypeDisplay(details.display);
+            }
+            String detailsKey = fileName + '\0' + position + '\0'
+                    + editor.getText().hashCode() + '\0' + source.name;
+            CompletionInfo.EntryDetails cached = completionDetails.get(detailsKey);
+            return cached == null ? source.name
+                    : cached.display == null ? source.name : prettifyJavaTypeDisplay(cached.display);
+        }
+
+        @Override
+        public ParameterizedCompletion.Parameter getParam(int index) {
+            List<ParameterizedCompletion.Parameter> params = getParameters();
+            return index >= 0 && index < params.size() ? params.get(index) : null;
+        }
+
+        @Override
+        public int getParamCount() {
+            return getParameters().size();
+        }
+
+        @Override
+        public boolean getShowParameterToolTip() {
+            return "method".equals(source.kind) || "function".equals(source.kind)
+                    || "constructor".equals(source.kind);
+        }
+
+        @Override
+        public ParameterizedCompletionInsertionInfo getInsertionInfo(JTextComponent jtc, boolean replaceTabs) {
+            ParameterizedCompletionInsertionInfo info = new ParameterizedCompletionInsertionInfo();
+            info.setTextToInsert(getReplacementText());
+            return info;
+        }
+
+        private List<ParameterizedCompletion.Parameter> getParameters() {
+            SignatureHelp signatureHelp = signatureHelpCache.get(fileName + '\0' + position);
+            if (signatureHelp != null && signatureHelp.items != null
+                    && signatureHelp.selectedItem >= 0
+                    && signatureHelp.selectedItem < signatureHelp.items.size()) {
+                SignatureHelp.Signature signature = signatureHelp.items.get(signatureHelp.selectedItem);
+                if (signature != null && signature.parameters != null) {
+                    List<ParameterizedCompletion.Parameter> result =
+                            new ArrayList<>(signature.parameters.size());
+                    for (SignatureHelp.Parameter parameter : signature.parameters) {
+                        if (parameter == null) continue;
+                        String name = parameter.name == null ? "" : parameter.name.trim();
+                        String type = parameter.display == null
+                                ? "" : prettifyJavaTypeDisplay(parameter.display).trim();
+                        ParameterizedCompletion.Parameter p =
+                                new ParameterizedCompletion.Parameter(type, name);
+                        if (parameter.documentation != null && !parameter.documentation.isBlank()) {
+                            p.setDescription(parameter.documentation);
+                        }
+                        result.add(p);
+                    }
+                    if (!result.isEmpty()) {
+                        return result;
+                    }
+                }
+            }
+            String definition = getDefinitionString();
+            int open = definition.indexOf('(');
+            int close = open < 0 ? -1 : findClosingParen(definition, open);
+            if (open < 0 || close < 0) {
+                return Collections.emptyList();
+            }
+            List<String> parts = splitParameters(definition.substring(open + 1, close));
+            if (parts.isEmpty()) {
+                return Collections.emptyList();
+            }
+            List<ParameterizedCompletion.Parameter> result = new ArrayList<>(parts.size());
+            for (String part : parts) {
+                part = part.trim();
+                if (part.isEmpty()) continue;
+                int colon = part.indexOf(':');
+                String name = colon >= 0 ? part.substring(0, colon).trim() : part.trim();
+                String type = colon >= 0 ? part.substring(colon + 1).trim() : "";
+                if (name.startsWith("...")) name = name.substring(3);
+                result.add(new ParameterizedCompletion.Parameter(type, name));
+            }
+            return result;
+        }
+
+        private int findClosingParen(String text, int open) {
+            int depth = 0;
+            for (int i = open; i < text.length(); ++i) {
+                char c = text.charAt(i);
+                if (c == '(') {
+                    ++depth;
+                } else if (c == ')') {
+                    --depth;
+                    if (depth == 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        private List<String> splitParameters(String text) {
+            List<String> parts = new ArrayList<>();
+            int start = 0;
+            int parentheses = 0;
+            int brackets = 0;
+            int braces = 0;
+            int angles = 0;
+            for (int i = 0; i < text.length(); ++i) {
+                char c = text.charAt(i);
+                switch (c) {
+                    case '(':
+                        ++parentheses;
+                        break;
+                    case ')':
+                        --parentheses;
+                        break;
+                    case '[':
+                        ++brackets;
+                        break;
+                    case ']':
+                        --brackets;
+                        break;
+                    case '{':
+                        ++braces;
+                        break;
+                    case '}':
+                        --braces;
+                        break;
+                    case '<':
+                        ++angles;
+                        break;
+                    case '>':
+                        --angles;
+                        break;
+                    case ',':
+                        if (parentheses == 0 && brackets == 0 && braces == 0 && angles == 0) {
+                            String part = text.substring(start, i).trim();
+                            if (!part.isEmpty()) parts.add(part);
+                            start = i + 1;
+                        }
+                        break;
+                }
+            }
+            String tail = text.substring(start).trim();
+            if (!tail.isEmpty()) parts.add(tail);
+            return parts;
+        }
+
+        @Override
         public String getSummary() {
             if (!TSLanguageServices.getShared().isLoaded()) {
                 return null;
             }
-            String detailsKey = fileName + '\0' + position + '\0' + source.name;
+            String detailsKey = fileName + '\0' + position + '\0'
+                    + editor.getText().hashCode() + '\0' + source.name;
             if (details == null) {
                 details = completionDetails.get(detailsKey);
             }
             if (details != null) {
-                return details.toMarkup(markdown, styleTag);
+                String markup = details.toMarkup(markdown, styleTag);
+                if (details.actions != null && !details.actions.isEmpty()) {
+                    StringBuilder actions = new StringBuilder(128);
+                    actions.append("<p class='head'>Quick fixes:</p>");
+                    for (int i = 0; i < details.actions.size(); ++i) {
+                        CodeAction action = details.actions.get(i);
+                        if (action == null || action.description == null) continue;
+                        actions.append("<p><a href='se-action:")
+                                .append(i)
+                                .append("'>")
+                                .append(EscapeUtil.escapeHtml(action.description))
+                                .append("</a></p>");
+                    }
+                    markup += actions;
+                }
+                return markup;
             }
             if (root != null && !detailsRequested) {
                 detailsRequested = true;
                 root.getCodeCompletionDetails(fileName, position, source, result -> {
-                    details = result;
+                    details = prettifyEntryDetailsDisplay(result);
                     if (result != null) {
                         completionDetails.put(detailsKey, result);
-                    }
-                    if (ac != null) {
-                        ac.doCompletion();
                     }
                 });
             }
@@ -799,6 +1488,9 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
 
         @Override
         public String getSecondaryText() {
+            if (source.sourceDisplay != null && !source.sourceDisplay.isBlank()) {
+                return source.sourceDisplay;
+            }
             return source.kind;
         }
 
@@ -962,4 +1654,75 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     
     private String styleTag;
     private MarkdownTransformer markdown;
+
+    private static <T extends Overview> T prettifyOverviewDisplay(T overview) {
+        if (overview != null && overview.display != null) {
+            overview.display = prettifyJavaTypeDisplay(overview.display);
+        }
+        return overview;
+    }
+
+    private static <T extends CompletionInfo.EntryDetails> T prettifyEntryDetailsDisplay(T details) {
+        if (details != null && details.display != null) {
+            details.display = prettifyJavaTypeDisplay(details.display);
+        }
+        return details;
+    }
+
+    private static String prettifyJavaTypeDisplay(String display) {
+        if (display == null || display.isEmpty()) {
+            return display;
+        }
+        Map<String, Integer> shortNameCounts = new HashMap<>();
+        Matcher countMatcher = JAVA_TYPED_REFERENCE_PATTERN.matcher(display);
+        while (countMatcher.find()) {
+            ParsedJavaType parsed = parseJavaTypeName(countMatcher.group(1));
+            shortNameCounts.merge(parsed.simpleName, 1, Integer::sum);
+        }
+        Matcher m = JAVA_TYPED_REFERENCE_PATTERN.matcher(display);
+        StringBuffer out = new StringBuffer(display.length());
+        while (m.find()) {
+            String fqcn = m.group(1);
+            ParsedJavaType parsed = parseJavaTypeName(fqcn);
+            boolean ambiguous = shortNameCounts.getOrDefault(parsed.simpleName, 0) > 1
+                    && !parsed.packageName.isEmpty();
+            String replacement = ambiguous
+                    ? parsed.simpleName + " (" + parsed.packageName + ")" + parsed.arraySuffix
+                    : parsed.simpleName + parsed.arraySuffix;
+            m.appendReplacement(out, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(out);
+        return out.toString();
+    }
+
+    private static ParsedJavaType parseJavaTypeName(String fqcn) {
+        if (fqcn == null || fqcn.isEmpty()) {
+            return new ParsedJavaType("", "", "");
+        }
+        int arrayDepth = 0;
+        while (fqcn.endsWith("[]")) {
+            fqcn = fqcn.substring(0, fqcn.length() - 2);
+            ++arrayDepth;
+        }
+        int dot = fqcn.lastIndexOf('.');
+        String packageName = dot >= 0 ? fqcn.substring(0, dot) : "";
+        String simpleName = dot >= 0 ? fqcn.substring(dot + 1) : fqcn;
+        StringBuilder arraySuffix = new StringBuilder(arrayDepth * 2);
+        for (int i = 0; i < arrayDepth; ++i) {
+            arraySuffix.append("[]");
+        }
+        return new ParsedJavaType(simpleName, packageName, arraySuffix.toString());
+    }
+
+    private static final class ParsedJavaType {
+        final String simpleName;
+        final String packageName;
+        final String arraySuffix;
+
+        ParsedJavaType(String simpleName, String packageName, String arraySuffix) {
+            this.simpleName = simpleName;
+            this.packageName = packageName;
+            this.arraySuffix = arraySuffix;
+        }
+    }
 }

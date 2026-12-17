@@ -160,6 +160,32 @@ declare global {
         constructor();
     }
 
+    class SignatureHelp {
+        constructor();
+        selectedItem: number;
+        activeParameter: number;
+        items: List<SignatureHelp.Signature>;
+    }
+
+    namespace SignatureHelp {
+        class Signature {
+            constructor();
+            prefix: string;
+            suffix: string;
+            separator: string;
+            display: string;
+            documentation: string;
+            parameters: List<SignatureHelp.Parameter>;
+        }
+        class Parameter {
+            constructor();
+            name: string;
+            display: string;
+            documentation: string;
+            isRest: boolean;
+        }
+    }
+
     class JavaTypes {
         static getTypeScriptTypeInfo(type: string): JavaString;
     }

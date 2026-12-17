@@ -21,6 +21,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Enumeration;
 import java.util.LinkedHashSet;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.Timer;
@@ -403,6 +405,182 @@ public class JavaTypes {
         return normalizeScriptClassName(importName);
     }
 
+    /**
+     * Returns package names matching a partially typed qualified Java name.
+     * Results use script aliases such as {@code arkham.project} when possible.
+     */
+    public static List<String> getJavaPackageSuggestions(String prefix) {
+        if (prefix == null) {
+            return List.of();
+        }
+        String scriptPrefix = prefix.trim();
+        String normalized = normalizeScriptPackageName(scriptPrefix);
+        Set<String> matches = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        boolean arkhamAlias = scriptPrefix.startsWith("arkham");
+        for (String packageName : findJrtOrGeneratedSubpackages(normalized)) {
+            if (packageName.toLowerCase().startsWith(normalized.toLowerCase())) {
+                if (arkhamAlias && packageName.startsWith("ca.cgjennings.apps.")) {
+                    matches.add("arkham." + packageName.substring("ca.cgjennings.apps.".length()));
+                } else {
+                    matches.add(packageName);
+                }
+            }
+        }
+        return new ArrayList<>(matches);
+    }
+
+    /**
+     * Returns public classes in the package implied by a partially typed
+     * qualified name.
+     */
+    public static List<String> getJavaClassSuggestions(String prefix) {
+        if (prefix == null) {
+            return List.of();
+        }
+        String scriptPrefix = prefix.trim();
+        int dot = scriptPrefix.lastIndexOf('.');
+        if (dot < 0) {
+            return List.of();
+        }
+        String scriptPackage = scriptPrefix.substring(0, dot);
+        String simplePrefix = scriptPrefix.substring(dot + 1);
+        String normalizedPackage = normalizeScriptPackageName(scriptPackage);
+        Set<String> matches = new LinkedHashSet<>();
+        for (String className : findTopLevelClassNames(normalizedPackage)) {
+            String simple = className.substring(className.lastIndexOf('.') + 1);
+            if (!simple.toLowerCase().startsWith(simplePrefix.toLowerCase())) {
+                continue;
+            }
+            if (scriptPrefix.startsWith("arkham.")) {
+                matches.add(scriptPackage + "." + simple);
+            } else {
+                matches.add(scriptPackage + "." + simple);
+            }
+        }
+        return new ArrayList<>(matches);
+    }
+
+    private static Set<String> findJrtOrGeneratedSubpackages(String packagePrefix) {
+        Set<String> names = new TreeSet<>();
+        if (packagePrefix.startsWith("java.") || packagePrefix.startsWith("javax.") || packagePrefix.isEmpty()) {
+            names.addAll(findJrtPackages(packagePrefix));
+        }
+        collectGeneratedPackages(packagePrefix, names);
+        return names;
+    }
+
+    private static Set<String> findJrtPackages(String prefix) {
+        Set<String> names = new LinkedHashSet<>();
+        try {
+            FileSystem fs;
+            URI jrt = URI.create("jrt:/");
+            try {
+                fs = FileSystems.getFileSystem(jrt);
+            } catch (Exception ex) {
+                fs = FileSystems.newFileSystem(jrt, Map.of());
+            }
+            Path modules = fs.getPath("/modules");
+            if (!Files.isDirectory(modules)) {
+                return names;
+            }
+            try (DirectoryStream<Path> moduleDirs = Files.newDirectoryStream(modules)) {
+                for (Path modulePath : moduleDirs) {
+                    collectJrtPackages(modulePath, modulePath, prefix, names);
+                }
+            }
+        } catch (Throwable t) {
+            StrangeEons.log.log(Level.FINE, "unable to enumerate JRT packages", t);
+        }
+        return names;
+    }
+
+    private static void collectJrtPackages(Path moduleRoot, Path dir, String prefix, Set<String> names) throws IOException {
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {
+            for (Path entry : entries) {
+                if (!Files.isDirectory(entry)) continue;
+                String rel = moduleRoot.relativize(entry).toString().replace('\\', '/');
+                String packageName = rel.replace('/', '.');
+                if (packageName.startsWith(prefix)) {
+                    names.add(packageName);
+                }
+                collectJrtPackages(moduleRoot, entry, prefix, names);
+            }
+        }
+    }
+
+    private static void collectGeneratedPackages(String packagePrefix, Set<String> names) {
+        ClassLoader[] loaders = {
+            Thread.currentThread().getContextClassLoader(),
+            JavaTypes.class.getClassLoader(),
+            ClassLoader.getSystemClassLoader()
+        };
+        for (ClassLoader loader : loaders) {
+            if (loader == null) continue;
+            try {
+                Enumeration<URL> urls = loader.getResources("resources/libraries/typescript/java");
+                while (urls.hasMoreElements()) {
+                    URL url = urls.nextElement();
+                    if ("file".equals(url.getProtocol())) {
+                        collectGeneratedPackageDirectory(new File(url.toURI()), "ca", packagePrefix, names);
+                    } else if ("jar".equals(url.getProtocol())) {
+                        collectGeneratedPackageJar(url, packagePrefix, names);
+                    }
+                }
+            } catch (Throwable t) {
+                StrangeEons.log.log(Level.FINE, "unable to enumerate generated Java typings", t);
+            }
+        }
+    }
+
+    private static void collectGeneratedPackageDirectory(File dir, String packageName,
+                                                         String packagePrefix, Set<String> names) {
+        if (!dir.isDirectory()) return;
+        if (packageName.startsWith(packagePrefix) && packageName.length() > 2) {
+            names.add(packageName);
+        }
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.isDirectory()) {
+                collectGeneratedPackageDirectory(file, packageName + "." + file.getName(),
+                        packagePrefix, names);
+            }
+        }
+    }
+
+    private static void collectGeneratedPackageJar(URL url, String packagePrefix, Set<String> names) {
+        try {
+            String spec = url.toExternalForm();
+            int bang = spec.indexOf("!/");
+            if (bang < 0) return;
+            String jarPath = spec.substring(4, bang);
+            jarPath = URLDecoder.decode(jarPath, StandardCharsets.UTF_8);
+            try (JarFile jar = new JarFile(jarPath)) {
+                Enumeration<JarEntry> entries = jar.entries();
+                Set<String> packages = new LinkedHashSet<>();
+                while (entries.hasMoreElements()) {
+                    JarEntry entry = entries.nextElement();
+                    String name = entry.getName();
+                    String prefix = "resources/libraries/typescript/java/";
+                    if (!entry.isDirectory() && name.startsWith(prefix) && name.endsWith(".d.ts")) {
+                        String path = name.substring(prefix.length());
+                        int slash = path.lastIndexOf('/');
+                        if (slash > 0) {
+                            packages.add(path.substring(0, slash).replace('/', '.'));
+                        }
+                    }
+                }
+                for (String packageName : packages) {
+                    if (packageName.startsWith(packagePrefix) && packageName.length() > 2) {
+                        names.add(packageName);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            StrangeEons.log.log(Level.FINE, "unable to enumerate packaged Java typings", t);
+        }
+    }
+
     private static Class<?> resolveClass(String importName) throws ClassNotFoundException {
         String normalized = normalizeScriptClassName(importName);
 
@@ -571,6 +749,13 @@ public class JavaTypes {
             b.append(memberName(f.getName())).append(": ").append(mapType(f.getType())).append(";\n");
         }
 
+        Map<String, Integer> overloadCounts = new HashMap<>();
+        for (Method m : c.getMethods()) {
+            if (!Modifier.isPublic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) continue;
+            if (m.getDeclaringClass() == Object.class) continue;
+            overloadCounts.merge(m.getName(), 1, Integer::sum);
+        }
+
         for (Method m : c.getMethods()) {
             if (!Modifier.isPublic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) continue;
             if (m.getDeclaringClass() == Object.class) continue;
@@ -581,6 +766,21 @@ public class JavaTypes {
             b.append(memberName(m.getName())).append('(')
                     .append(parameterList(m.getParameterTypes()))
                     .append("): ").append(mapType(m.getReturnType())).append(";\n");
+            if (overloadCounts.getOrDefault(m.getName(), 0) > 1) {
+                b.append("  ");
+                if (Modifier.isStatic(m.getModifiers())) {
+                    b.append("static ");
+                }
+                b.append("[\"")
+                        .append(m.getName())
+                        .append('(')
+                        .append(javaSignatureParameterList(m.getParameterTypes()))
+                        .append(")\"](")
+                        .append(parameterList(m.getParameterTypes()))
+                        .append("): ")
+                        .append(mapType(m.getReturnType()))
+                        .append(";\n");
+            }
         }
 
         b.append("}\n");
@@ -591,9 +791,75 @@ public class JavaTypes {
         StringBuilder b = new StringBuilder(64);
         for (int i = 0; i < types.length; ++i) {
             if (i > 0) b.append(", ");
-            b.append("p").append(i).append(": ").append(mapType(types[i]));
+            b.append("p").append(i).append(": ").append(mapParameterType(types[i]));
         }
         return b.toString();
+    }
+
+    private static String javaSignatureParameterList(Class<?>[] types) {
+        StringBuilder b = new StringBuilder(64);
+        for (int i = 0; i < types.length; ++i) {
+            if (i > 0) b.append(", ");
+            b.append(javaSignatureTypeName(types[i]));
+        }
+        return b.toString();
+    }
+
+    private static String javaSignatureTypeName(Class<?> type) {
+        if (type.isArray()) {
+            return javaSignatureTypeName(type.getComponentType()) + "[]";
+        }
+        String canonical = type.getCanonicalName();
+        return canonical == null ? type.getName() : canonical;
+    }
+
+    private static String mapParameterType(Class<?> type) {
+        String mapped = mapType(type);
+        String functional = toFunctionalType(type);
+        if (functional == null) {
+            return mapped;
+        }
+        return mapped + " | " + functional;
+    }
+
+    private static String toFunctionalType(Class<?> type) {
+        if (!type.isInterface()) {
+            return null;
+        }
+        Method sam = findFunctionalMethod(type);
+        if (sam == null) {
+            return null;
+        }
+        StringBuilder b = new StringBuilder(64);
+        b.append('(');
+        Class<?>[] params = sam.getParameterTypes();
+        for (int i = 0; i < params.length; ++i) {
+            if (i > 0) b.append(", ");
+            b.append("p").append(i).append(": ").append(mapType(params[i]));
+        }
+        b.append(") => ").append(mapType(sam.getReturnType()));
+        return b.toString();
+    }
+
+    private static Method findFunctionalMethod(Class<?> type) {
+        Method candidate = null;
+        for (Method method : type.getMethods()) {
+            int modifiers = method.getModifiers();
+            if (method.isDefault() || Modifier.isStatic(modifiers)) {
+                continue;
+            }
+            if (!Modifier.isAbstract(modifiers)) {
+                continue;
+            }
+            if (method.getDeclaringClass() == Object.class) {
+                continue;
+            }
+            if (candidate != null) {
+                return null;
+            }
+            candidate = method;
+        }
+        return candidate;
     }
 
     private static String mapType(Class<?> type) {
@@ -601,8 +867,10 @@ public class JavaTypes {
         if (type == Boolean.TYPE || type == Boolean.class) return "boolean";
         if (type == String.class || type == Character.TYPE || type == Character.class) return "string";
         if (type.isPrimitive() || Number.class.isAssignableFrom(type)) return "number";
-        if (type.isArray()) return "any[]";
-        return "any";
+        if (type.isArray()) return "Array<" + mapType(type.getComponentType()) + '>';
+        if (type == Object.class) return "any";
+        if (type == Class.class) return "JavaClass<any>";
+        return "JavaObject<\"" + javaSignatureTypeName(type) + "\">";
     }
 
     private static String memberName(String name) {

@@ -1,5 +1,6 @@
 package ca.cgjennings.apps.arkham.plugins.typescript;
 
+import ca.cgjennings.ui.textedit.CodeEditorBase;
 import java.util.List;
 
 /**
@@ -26,5 +27,26 @@ public class CodeAction {
         this.description = description;
         this.changes = changes;
         this.jsActionInfo = data;
+    }
+
+    /**
+     * Applies this action to an open editor. Only changes for the editor's
+     * current source file are applied.
+     */
+    public void apply(CodeEditorBase editor) {
+        if (changes == null) {
+            return;
+        }
+        editor.beginCompoundEdit();
+        try {
+            for (FileTextChanges fileChanges : changes) {
+                if (fileChanges == null || fileChanges.isNewFile) {
+                    continue;
+                }
+                fileChanges.apply(editor);
+            }
+        } finally {
+            editor.endCompoundEdit();
+        }
     }
 }

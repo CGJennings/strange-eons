@@ -2,6 +2,7 @@ package ca.cgjennings.apps.arkham.plugins;
 
 import ca.cgjennings.apps.arkham.StrangeEons;
 import ca.cgjennings.apps.arkham.StrangeEonsAppWindow;
+import ca.cgjennings.apps.arkham.project.Project;
 import ca.cgjennings.apps.arkham.TextEncoding;
 import ca.cgjennings.apps.arkham.dialog.ErrorDialog;
 import ca.cgjennings.apps.arkham.dialog.prefs.Preferences;
@@ -10,6 +11,7 @@ import ca.cgjennings.apps.arkham.plugins.engine.SEScriptEngineFactory;
 import ca.cgjennings.apps.arkham.plugins.engine.SettingBindings;
 import java.awt.EventQueue;
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,8 +20,18 @@ import java.io.Reader;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
 import java.util.logging.Level;
 import javax.script.Bindings;
 import javax.script.Invocable;
@@ -753,6 +765,139 @@ public final class ScriptMonkey {
             engine.eval(library);
         } finally {
             engine.put(ScriptEngine.FILENAME, oldFile);
+        }
+    }
+
+    /**
+     * Returns the names of standard script libraries currently visible on the
+     * application and plug-in classpaths.
+     */
+    public static List<String> getLibraryNames() {
+        Set<String> names = new LinkedHashSet<>();
+        String prefix = "resources/libraries/";
+        ClassLoader[] loaders = {
+            Thread.currentThread().getContextClassLoader(),
+            ScriptMonkey.class.getClassLoader(),
+            ClassLoader.getSystemClassLoader()
+        };
+        for (ClassLoader loader : loaders) {
+            if (loader == null) continue;
+            try {
+                Enumeration<URL> urls = loader.getResources(prefix);
+                while (urls.hasMoreElements()) {
+                    URL url = urls.nextElement();
+                    if ("file".equals(url.getProtocol())) {
+                        File directory = new File(URLDecoder.decode(url.getPath(), StandardCharsets.UTF_8));
+                        File[] entries = directory.listFiles();
+                        if (entries != null) {
+                            for (File entry : entries) {
+                                addLibraryName(names, entry.getName());
+                            }
+                        }
+                    } else if ("jar".equals(url.getProtocol())) {
+                        String external = url.toExternalForm();
+                        int bang = external.indexOf("!/");
+                        String jarUrl = bang < 0 ? external : external.substring(0, bang);
+                        if (jarUrl.startsWith("jar:")) {
+                            jarUrl = jarUrl.substring(4);
+                        }
+                        try (JarFile jar = new JarFile(new File(URLDecoder.decode(new URL(jarUrl).getPath(), StandardCharsets.UTF_8)))) {
+                            Enumeration<JarEntry> entries = jar.entries();
+                            while (entries.hasMoreElements()) {
+                                JarEntry entry = entries.nextElement();
+                                String name = entry.getName();
+                                if (name.startsWith(prefix) && !entry.isDirectory()) {
+                                    addLibraryName(names, name.substring(prefix.length()));
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                StrangeEons.log.log(Level.FINE, "unable to enumerate script libraries", t);
+            }
+        }
+        List<String> result = new ArrayList<>(names);
+        result.sort(String.CASE_INSENSITIVE_ORDER);
+        return result;
+    }
+
+    /**
+     * Returns script resource identifiers visible in the currently open project.
+     * The result contains both {@code res://} plugin resources and
+     * {@code project://} utility-script URLs.
+     */
+    public static List<String> getProjectScriptIdentifiers() {
+        Set<String> identifiers = new LinkedHashSet<>();
+        Project project = StrangeEons.getOpenProject();
+        if (project == null) {
+            return new ArrayList<>();
+        }
+        File root = project.getFile();
+        collectProjectScripts(root, root, identifiers);
+        collectPluginResources(root, root, identifiers);
+        List<String> result = new ArrayList<>(identifiers);
+        result.sort(String.CASE_INSENSITIVE_ORDER);
+        return result;
+    }
+
+    private static void collectProjectScripts(File root, File folder, Set<String> identifiers) {
+        File[] entries = folder.listFiles();
+        if (entries == null) {
+            return;
+        }
+        for (File entry : entries) {
+            if (entry.isDirectory()) {
+                collectProjectScripts(root, entry, identifiers);
+            } else if (isScriptFile(entry.getName())) {
+                String relative = root.toURI().relativize(entry.toURI()).getPath();
+                identifiers.add("project://" + relative);
+            }
+        }
+    }
+
+    private static void collectPluginResources(File root, File folder, Set<String> identifiers) {
+        File[] entries = folder.listFiles();
+        if (entries == null) {
+            return;
+        }
+        for (File entry : entries) {
+            if (!entry.isDirectory()) {
+                continue;
+            }
+            if (entry.getName().equals("resources")) {
+                collectResourceScripts(entry, entry, identifiers);
+            } else {
+                collectPluginResources(root, entry, identifiers);
+            }
+        }
+    }
+
+    private static void collectResourceScripts(File resourceRoot, File folder, Set<String> identifiers) {
+        File[] entries = folder.listFiles();
+        if (entries == null) {
+            return;
+        }
+        for (File entry : entries) {
+            if (entry.isDirectory()) {
+                collectResourceScripts(resourceRoot, entry, identifiers);
+            } else if (isScriptFile(entry.getName())) {
+                String relative = resourceRoot.toURI().relativize(entry.toURI()).getPath();
+                identifiers.add("res://" + relative);
+            }
+        }
+    }
+
+    private static boolean isScriptFile(String name) {
+        String lower = name.toLowerCase(Locale.CANADA);
+        return lower.endsWith(".js") || lower.endsWith(".ts");
+    }
+
+    private static void addLibraryName(Set<String> names, String fileName) {
+        if (fileName.endsWith(".js")) {
+            names.add(fileName.substring(0, fileName.length() - 3));
+        } else if (fileName.endsWith(".doc")) {
+            names.add(fileName.substring(0, fileName.length() - 4));
         }
     }
 

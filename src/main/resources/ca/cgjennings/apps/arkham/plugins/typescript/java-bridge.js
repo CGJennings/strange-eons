@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.getOverview = exports.getNavigationTree = exports.getCodeCompletionDetails = exports.getCodeCompletions = exports.getDiagnostics = exports.compile = exports.createLanguageServiceHost = exports.createLanguageService = exports.createSnapshot = exports.transpile = exports.getServicesLib = exports.getVersion = void 0;
+exports.getSignatureHelp = exports.getOverview = exports.getNavigationTree = exports.getCodeCompletionDetails = exports.getCodeCompletions = exports.getDiagnostics = exports.compile = exports.createLanguageServiceHost = exports.createLanguageService = exports.createSnapshot = exports.transpile = exports.getServicesLib = exports.getVersion = void 0;
 var ts = require("typescript");
 var arkham = Packages.ca.cgjennings.apps.arkham;
 importClass(arkham.project.ProjectUtilities);
@@ -15,6 +15,7 @@ importClass(arkham.plugins.typescript.CodeAction);
 importClass(arkham.plugins.typescript.FileTextChanges);
 importClass(arkham.plugins.typescript.NavigationTree);
 importClass(arkham.plugins.typescript.Overview);
+importClass(arkham.plugins.typescript.SignatureHelp);
 importClass(arkham.plugins.typescript.JavaTypes);
 importClass(java.util.ArrayList);
 var COMPILER_OPTIONS = {
@@ -305,6 +306,38 @@ function getOverview(service, fileName, position) {
     return overview;
 }
 exports.getOverview = getOverview;
+function getSignatureHelp(service, fileName, position) {
+    var items = service.getSignatureHelpItems(String(fileName), position, undefined);
+    if (items == null)
+        return null;
+    var javaHelp = new SignatureHelp();
+    javaHelp.selectedItem = items.selectedItemIndex;
+    javaHelp.activeParameter = items.argumentIndex;
+    javaHelp.items = new ArrayList(items.items.length);
+    for (var i = 0; i < items.items.length; ++i) {
+        var item = items.items[i];
+        var javaSignature = new SignatureHelp.Signature();
+        javaSignature.prefix = mergeDocParts(item.prefixDisplayParts);
+        javaSignature.suffix = mergeDocParts(item.suffixDisplayParts);
+        javaSignature.separator = mergeDocParts(item.separatorDisplayParts);
+        javaSignature.display = javaSignature.prefix + javaSignature.separator + javaSignature.suffix;
+        javaSignature.documentation = mergeDocParts(item.documentation);
+        javaSignature.parameters = new ArrayList(item.parameters.length);
+        for (var p = 0; p < item.parameters.length; ++p) {
+            var parameter = item.parameters[p];
+            var javaParameter = new SignatureHelp.Parameter();
+            javaParameter.name = mergeDocParts(parameter.displayParts);
+            javaParameter.display = mergeDocParts(parameter.displayParts);
+            javaParameter.documentation = mergeDocParts(parameter.documentation);
+            javaParameter.isRest = parameter.isOptional !== true && parameter.displayParts
+                && parameter.displayParts.some(function (part) { return part.text.indexOf("...") >= 0; });
+            javaSignature.parameters.add(javaParameter);
+        }
+        javaHelp.items.add(javaSignature);
+    }
+    return javaHelp;
+}
+exports.getSignatureHelp = getSignatureHelp;
 function convertDocTag(tag) {
     var type = tag.name;
     var parts = ["", ""];

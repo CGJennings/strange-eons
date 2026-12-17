@@ -57,6 +57,13 @@ declare const sourcefile: string | "Quickscript";
 declare function useLibrary(libraryName: string): void;
 
 /**
+ * Loads a JavaScript or TypeScript module. A name without a slash loads a
+ * standard script library or Java class. A path or resource URL loads a
+ * module resource. This is primarily used by TypeScript import transpilation.
+ */
+declare function require(modulePath: string): any;
+
+/**
  * Stops executing the script. If the script attached event listeners to objects or started other threads, they will continue to operate.
  */
 declare function exit(): void;

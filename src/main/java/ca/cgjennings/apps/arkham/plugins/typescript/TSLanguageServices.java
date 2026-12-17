@@ -482,6 +482,16 @@ public final class TSLanguageServices {
     }
     
     private static final int GET_OVERVIEW = 12;
+
+    public SignatureHelp getSignatureHelp(Object languageService, String fileName, int position) {
+        return invokeSync(GET_SIGNATURE_HELP, languageService, fileName, position);
+    }
+
+    public void getSignatureHelp(Object languageService, String fileName, int position, Consumer<SignatureHelp> callback) {
+        invoke(GET_SIGNATURE_HELP, callback, languageService, fileName, position);
+    }
+
+    private static final int GET_SIGNATURE_HELP = 13;
             
             
     /**
@@ -537,6 +547,9 @@ public final class TSLanguageServices {
                     break;
                 case GET_OVERVIEW:
                     ((Request<Overview>) r).send(services.getOverview(r.args[0], (String) r.args[1], (Integer) r.args[2]));
+                    break;
+                case GET_SIGNATURE_HELP:
+                    ((Request<SignatureHelp>) r).send(services.getSignatureHelp(r.args[0], (String) r.args[1], (Integer) r.args[2]));
                     break;
                 default:
                     throw new AssertionError("unknown request type");
@@ -713,5 +726,8 @@ public final class TSLanguageServices {
         
         /** Returns a quick overview of the node at the specified position. */
         Overview getOverview(Object languageService, String fileName, int position);
+
+        /** Returns signature help at the specified position. */
+        SignatureHelp getSignatureHelp(Object languageService, String fileName, int position);
     }
 }

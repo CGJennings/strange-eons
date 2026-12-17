@@ -269,6 +269,16 @@ public class CompilationRoot {
         withLanguageService(service -> ts.getOverview(service, fileName, position, callback));
     }
 
+    public SignatureHelp getSignatureHelp(String fileName, int position) {
+        log.log(Level.FINE, "getting signature help for \"{0}:{1}\"", new Object[] {fileName, position});
+        return ts.getSignatureHelp(langService(), fileName, position);
+    }
+
+    public void getSignatureHelp(String fileName, int position, Consumer<SignatureHelp> callback) {
+        log.log(Level.FINE, "getting signature help for \"{0}:{1}\"", new Object[] {fileName, position});
+        withLanguageService(service -> ts.getSignatureHelp(service, fileName, position, callback));
+    }
+
     /**
      * Builds the language service and warms TypeScript's document graph in the
      * background. The callback is optional.

@@ -1,6 +1,7 @@
 package ca.cgjennings.apps.arkham.plugins.typescript;
 
 import ca.cgjennings.ui.textedit.CodeEditorBase;
+import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -21,9 +22,9 @@ public class FileTextChanges {
     public void apply(CodeEditorBase editor) {
         editor.beginCompoundEdit();
         try {
-            for (TextChange tc : changes) {
-                tc.apply(editor);
-            }
+            changes.stream()
+                    .sorted(Comparator.comparingInt((TextChange tc) -> tc.start).reversed())
+                    .forEach(tc -> tc.apply(editor));
         } finally {
             editor.endCompoundEdit();
         }
