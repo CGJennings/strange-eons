@@ -32,6 +32,13 @@ import java.util.regex.Pattern;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.logging.Level;
+import org.fife.rsta.ac.java.JarManager;
+import org.fife.rsta.ac.java.buildpath.DirLibraryInfo;
+import org.fife.rsta.ac.java.buildpath.JarLibraryInfo;
+import org.fife.rsta.ac.java.classreader.AccessFlags;
+import org.fife.rsta.ac.java.classreader.ClassFile;
+import org.fife.rsta.ac.java.classreader.FieldInfo;
+import org.fife.rsta.ac.java.classreader.MethodInfo;
 
 /**
  * Given a Java import, returns a {@code .d.ts} type definition file.
@@ -113,18 +120,15 @@ public class JavaTypes {
                 return generated;
             }
 
-            Class<?> klass;
             try {
-                klass = resolveClass(importName);
-            } catch (ClassNotFoundException cnf) {
-                // do not cache: might be added to classpath later
-                return null;
-            }
-            
-            try {
+                String typeInfo = defineClassType(importName);
+                if (typeInfo == null || typeInfo.isBlank()) {
+                    // do not cache: might be added to classpath later
+                    return null;
+                }
                 var entry = new CacheEntry();
                 entry.time = now;
-                entry.value = define(klass);
+                entry.value = typeInfo;
                 cache.put(importName, entry);
                 scheduleCacheFlush();
                 return entry.value;
@@ -156,7 +160,6 @@ public class JavaTypes {
             }
 
             try {
-                Class<?> klass = resolveClass(normalized);
                 String[] parts = scriptName.split("\\.");
                 if (parts.length < 2) {
                     return null;
@@ -164,7 +167,13 @@ public class JavaTypes {
 
                 String declaration = getGeneratedClassDeclaration(normalized);
                 if (declaration == null) {
-                    declaration = define(klass).replaceFirst("^declare\\s+class", "class");
+                    declaration = defineClassType(normalized);
+                    if (declaration != null) {
+                        declaration = declaration.replaceFirst("^declare\\s+class", "class");
+                    }
+                }
+                if (declaration == null || declaration.isBlank()) {
+                    return null;
                 }
                 StringBuilder out = new StringBuilder(declaration.length() + 64);
                 for (int i = 0; i < parts.length - 1; ++i) {
@@ -181,10 +190,70 @@ public class JavaTypes {
                 cache.put(cacheKey, entry);
                 scheduleCacheFlush();
                 return entry.value;
-            } catch (ClassNotFoundException ex) {
+            } catch (Throwable ex) {
                 return null;
             }
         }
+    }
+
+    /**
+     * Returns a declaration for a Java package reference such as
+     * {@code arkham.component}. The terminal segment is exposed as a package
+     * object so partially qualified references are not inferred as {@code any}.
+     */
+    public static String getTypeScriptPackageNamespaceInfo(String packageName) {
+        synchronized (JavaTypes.class) {
+            String scriptName = packageName.trim();
+            String normalized = normalizeScriptPackageName(scriptName);
+            int lastDot = scriptName.lastIndexOf('.');
+            if (lastDot < 0 || !isKnownPackage(normalized)) {
+                return null;
+            }
+            String cacheKey = "package-namespace:" + scriptName;
+            if (cache == null) {
+                cache = new HashMap<>();
+            }
+            CacheEntry cached = cache.get(cacheKey);
+            if (cached != null) {
+                cached.time = System.currentTimeMillis();
+                return cached.value;
+            }
+
+            String[] parents = scriptName.substring(0, lastDot).split("\\.");
+            String terminal = scriptName.substring(lastDot + 1);
+            StringBuilder declaration = new StringBuilder(160);
+            for (String parent : parents) {
+                declaration.append("declare namespace ").append(parent).append(" {\n");
+            }
+            declaration.append("const ").append(terminal)
+                    .append(": JavaPackage<\"").append(normalized).append("\">;\n");
+            for (int i = 0; i < parents.length; ++i) {
+                declaration.append("}\n");
+            }
+
+            CacheEntry entry = new CacheEntry();
+            entry.time = System.currentTimeMillis();
+            entry.value = declaration.toString();
+            cache.put(cacheKey, entry);
+            scheduleCacheFlush();
+            return entry.value;
+        }
+    }
+
+    private static boolean isKnownPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) {
+            return false;
+        }
+        if (!findTopLevelClassNames(packageName).isEmpty()) {
+            return true;
+        }
+        String childPrefix = packageName + '.';
+        for (String child : findJrtOrGeneratedSubpackages(packageName)) {
+            if (child.startsWith(childPrefix) || child.equals(packageName)) {
+                return true;
+            }
+        }
+        return getRstaJarManager().getClassEntry(packageName) != null;
     }
 
     /**
@@ -227,20 +296,15 @@ public class JavaTypes {
                 StringBuilder out = new StringBuilder(2048);
                 Set<String> simpleNames = new HashSet<>();
                 for (String className : classNames) {
-                    Class<?> klass;
-                    try {
-                        klass = Class.forName(className);
-                    } catch (Throwable t) {
+                    String declaration = defineClassType(className);
+                    if (declaration == null || declaration.isBlank()) {
                         continue;
                     }
-                    if (!Modifier.isPublic(klass.getModifiers())) {
-                        continue;
-                    }
-                    String simple = klass.getSimpleName();
+                    String simple = className.substring(className.lastIndexOf('.') + 1);
                     if (simple == null || simple.isEmpty() || !simpleNames.add(simple)) {
                         continue;
                     }
-                    out.append(define(klass)).append('\n');
+                    out.append(declaration).append('\n');
                 }
 
                 if (out.length() == 0) {
@@ -606,6 +670,7 @@ public class JavaTypes {
             names.addAll(findJrtClasses(packageName));
         }
         names.addAll(findClasspathClasses(packageName));
+        names.addAll(findRstaClasses(packageName));
 
         Set<String> out = new LinkedHashSet<>();
         for (String name : names) {
@@ -615,6 +680,81 @@ public class JavaTypes {
             out.add(name);
         }
         return out;
+    }
+
+    private static volatile JarManager rstaJarManager;
+    private static final Map<String, Set<String>> rstaClassesByPackage = new HashMap<>();
+
+    private static Set<String> findRstaClasses(String packageName) {
+        synchronized (rstaClassesByPackage) {
+            Set<String> cached = rstaClassesByPackage.get(packageName);
+            if (cached != null) {
+                return cached;
+            }
+        }
+
+        Set<String> out = new LinkedHashSet<>();
+        try {
+            JarManager jm = getRstaJarManager();
+            if (jm != null) {
+                List<ClassFile> classes = jm.getClassesInPackage(packageName, false);
+                if (classes != null) {
+                    for (ClassFile cf : classes) {
+                        if (cf == null) continue;
+                        String name = cf.getClassName(true);
+                        if (name == null || name.isEmpty() || name.indexOf('$') >= 0) continue;
+                        out.add(name);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            StrangeEons.log.log(Level.FINE, "unable to list RSTA classes for " + packageName, t);
+        }
+
+        Set<String> immutable = Set.copyOf(out);
+        synchronized (rstaClassesByPackage) {
+            rstaClassesByPackage.put(packageName, immutable);
+        }
+        return immutable;
+    }
+
+    private static JarManager getRstaJarManager() {
+        JarManager jm = rstaJarManager;
+        if (jm != null) {
+            return jm;
+        }
+        synchronized (JavaTypes.class) {
+            if (rstaJarManager != null) {
+                return rstaJarManager;
+            }
+            jm = new JarManager();
+            try {
+                jm.addCurrentJreClassFileSource();
+            } catch (Throwable t) {
+                StrangeEons.log.log(Level.FINE, "unable to add current JRE to RSTA class path", t);
+            }
+
+            String classPath = System.getProperty("java.class.path", "");
+            if (!classPath.isEmpty()) {
+                String[] entries = classPath.split(Pattern.quote(File.pathSeparator));
+                for (String entry : entries) {
+                    if (entry == null || entry.isBlank()) continue;
+                    File file = new File(entry);
+                    if (!file.exists()) continue;
+                    try {
+                        if (file.isDirectory()) {
+                            jm.addClassFileSource(new DirLibraryInfo(file));
+                        } else if (file.isFile() && file.getName().endsWith(".jar")) {
+                            jm.addClassFileSource(new JarLibraryInfo(file));
+                        }
+                    } catch (Throwable t) {
+                        StrangeEons.log.log(Level.FINER, "unable to add classpath entry to RSTA index: " + file, t);
+                    }
+                }
+            }
+            rstaJarManager = jm;
+            return jm;
+        }
     }
 
     private static Set<String> findJrtClasses(String packageName) {
@@ -729,6 +869,116 @@ public class JavaTypes {
             StrangeEons.log.log(Level.FINE, "unable to read classes from jar " + url, t);
         }
     }
+
+    private static String defineClassType(String className) {
+        String normalized = normalizeScriptClassName(className);
+        Class<?> klass = null;
+        try {
+            klass = resolveClass(normalized);
+        } catch (ClassNotFoundException ex) {
+            // fall through to RSTA class metadata
+        }
+        if (klass != null) {
+            return define(klass);
+        }
+        return defineWithRsta(normalized);
+    }
+
+    private static String defineWithRsta(String className) {
+        try {
+            JarManager jm = getRstaJarManager();
+            if (jm == null) {
+                return null;
+            }
+            ClassFile cf = jm.getClassEntry(className);
+            if (cf == null || (cf.getAccessFlags() & Modifier.PUBLIC) == 0) {
+                return null;
+            }
+
+            StringBuilder b = new StringBuilder(1024);
+            String simpleClassName = className.substring(className.lastIndexOf('.') + 1);
+            b.append("declare class ").append(simpleClassName).append(" {\n");
+
+            Map<String, Integer> overloadCounts = new HashMap<>();
+            for (int i = 0; i < cf.getMethodCount(); ++i) {
+                MethodInfo method = cf.getMethodInfo(i);
+                if (method == null || !isPublicMember(method)) {
+                    continue;
+                }
+                if (!method.isConstructor()) {
+                    overloadCounts.merge(method.getName(), 1, Integer::sum);
+                }
+            }
+
+            for (int i = 0; i < cf.getMethodCount(); ++i) {
+                MethodInfo method = cf.getMethodInfo(i);
+                if (method == null || !isPublicMember(method)) {
+                    continue;
+                }
+                String[] parameterTypes = method.getParameterTypes();
+                if (method.isConstructor()) {
+                    b.append("  constructor(")
+                            .append(parameterList(parameterTypes))
+                            .append(");\n");
+                    continue;
+                }
+
+                b.append("  ");
+                if (method.isStatic()) {
+                    b.append("static ");
+                }
+                b.append(memberName(method.getName()))
+                        .append('(')
+                        .append(parameterList(parameterTypes))
+                        .append("): ")
+                        .append(mapType(method.getReturnTypeString(true)))
+                        .append(";\n");
+                if (overloadCounts.getOrDefault(method.getName(), 0) > 1) {
+                    b.append("  ");
+                    if (method.isStatic()) {
+                        b.append("static ");
+                    }
+                    b.append("[\"")
+                            .append(method.getName())
+                            .append('(')
+                            .append(javaSignatureParameterList(parameterTypes))
+                            .append(")\"](")
+                            .append(parameterList(parameterTypes))
+                            .append("): ")
+                            .append(mapType(method.getReturnTypeString(true)))
+                            .append(";\n");
+                }
+            }
+
+            for (int i = 0; i < cf.getFieldCount(); ++i) {
+                FieldInfo field = cf.getFieldInfo(i);
+                if (field == null || !isPublicMember(field)) {
+                    continue;
+                }
+                b.append("  ");
+                if (field.isStatic()) {
+                    b.append("static ");
+                }
+                b.append(memberName(field.getName()))
+                        .append(": ")
+                        .append(mapType(field.getTypeString(true)))
+                        .append(";\n");
+            }
+
+            b.append("}\n");
+            return b.toString();
+        } catch (Throwable t) {
+            StrangeEons.log.log(Level.FINE, "unable to build RSTA declaration for " + className, t);
+            return null;
+        }
+    }
+
+    private static boolean isPublicMember(org.fife.rsta.ac.java.classreader.MemberInfo member) {
+        if ((member.getAccessFlags() & Modifier.PUBLIC) == 0) {
+            return false;
+        }
+        return (member.getAccessFlags() & AccessFlags.ACC_SYNTHETIC) == 0;
+    }
     
     private static String define(Class<?> c) {
         String name = c.getSimpleName();
@@ -796,7 +1046,31 @@ public class JavaTypes {
         return b.toString();
     }
 
+    private static String parameterList(String[] types) {
+        if (types == null || types.length == 0) {
+            return "";
+        }
+        StringBuilder b = new StringBuilder(64);
+        for (int i = 0; i < types.length; ++i) {
+            if (i > 0) b.append(", ");
+            b.append("p").append(i).append(": ").append(mapParameterType(types[i]));
+        }
+        return b.toString();
+    }
+
     private static String javaSignatureParameterList(Class<?>[] types) {
+        StringBuilder b = new StringBuilder(64);
+        for (int i = 0; i < types.length; ++i) {
+            if (i > 0) b.append(", ");
+            b.append(javaSignatureTypeName(types[i]));
+        }
+        return b.toString();
+    }
+
+    private static String javaSignatureParameterList(String[] types) {
+        if (types == null || types.length == 0) {
+            return "";
+        }
         StringBuilder b = new StringBuilder(64);
         for (int i = 0; i < types.length; ++i) {
             if (i > 0) b.append(", ");
@@ -813,8 +1087,34 @@ public class JavaTypes {
         return canonical == null ? type.getName() : canonical;
     }
 
+    private static String javaSignatureTypeName(String typeName) {
+        String normalized = normalizeTypeName(typeName);
+        if (normalized.isEmpty()) {
+            return "java.lang.Object";
+        }
+        return normalized;
+    }
+
     private static String mapParameterType(Class<?> type) {
         String mapped = mapType(type);
+        String functional = toFunctionalType(type);
+        if (functional == null) {
+            return mapped;
+        }
+        return mapped + " | " + functional;
+    }
+
+    private static String mapParameterType(String typeName) {
+        String mapped = mapType(typeName);
+        Class<?> type = null;
+        try {
+            type = resolveClass(typeName);
+        } catch (Throwable t) {
+            // unresolved via reflection; no functional-interface hint available
+        }
+        if (type == null) {
+            return mapped;
+        }
         String functional = toFunctionalType(type);
         if (functional == null) {
             return mapped;
@@ -871,6 +1171,48 @@ public class JavaTypes {
         if (type == Object.class) return "any";
         if (type == Class.class) return "JavaClass<any>";
         return "JavaObject<\"" + javaSignatureTypeName(type) + "\">";
+    }
+
+    private static String mapType(String typeName) {
+        String normalized = normalizeTypeName(typeName);
+        if (normalized.isEmpty()) return "any";
+        if ("void".equals(normalized) || "java.lang.Void".equals(normalized)) return "void";
+        if ("boolean".equals(normalized) || "java.lang.Boolean".equals(normalized)) return "boolean";
+        if ("char".equals(normalized) || "java.lang.Character".equals(normalized) || "java.lang.String".equals(normalized)) return "string";
+        if (isNumericTypeName(normalized)) return "number";
+        if (normalized.endsWith("[]")) {
+            return "Array<" + mapType(normalized.substring(0, normalized.length() - 2)) + '>';
+        }
+        if ("java.lang.Object".equals(normalized)) return "any";
+        if ("java.lang.Class".equals(normalized)) return "JavaClass<any>";
+        return "JavaObject<\"" + normalized + "\">";
+    }
+
+    private static String normalizeTypeName(String typeName) {
+        if (typeName == null) {
+            return "";
+        }
+        String normalized = typeName.trim();
+        int generic = normalized.indexOf('<');
+        if (generic >= 0) {
+            normalized = normalized.substring(0, generic);
+        }
+        return normalized;
+    }
+
+    private static boolean isNumericTypeName(String normalized) {
+        return "byte".equals(normalized)
+                || "short".equals(normalized)
+                || "int".equals(normalized)
+                || "long".equals(normalized)
+                || "float".equals(normalized)
+                || "double".equals(normalized)
+                || "java.lang.Byte".equals(normalized)
+                || "java.lang.Short".equals(normalized)
+                || "java.lang.Integer".equals(normalized)
+                || "java.lang.Long".equals(normalized)
+                || "java.lang.Float".equals(normalized)
+                || "java.lang.Double".equals(normalized);
     }
 
     private static String memberName(String name) {

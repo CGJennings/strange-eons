@@ -19,21 +19,23 @@
  */
 declare module extension {
     /** The `gamedata.Game` class. */
-    type Game = JavaObject<"gamedata.Game">;
+    const Game: typeof gamedata.Game;
     /** The `gamedata.Expansion` class. */
-    type Expansion = JavaObject<"gamedata.Expansion">;
+    const Expansion: typeof gamedata.Expansion;
     /** The `gamedata.ClassMap` class. */
-    type ClassMap = JavaObject<"gamedata.ClassMap">;
+    const ClassMap: typeof gamedata.ClassMap;
+    /** The `gamedata.ConversionMap` class. */
+    const ConversionMap: typeof gamedata.ConversionMap;
     /** The `gamedata.ExpansionSymbolTemplate` class. */
-    type ExpansionSymbolTemplate = JavaObject<"gamedata.ExpansionSymbolTemplate">;
+    const ExpansionSymbolTemplate: typeof gamedata.ExpansionSymbolTemplate;
     /** The `gamedata.AbstractExpansionSymbolTemplate` class. */
-    type AbstractExpansionSymbolTemplate = JavaObject<"gamedata.AbstractExpansionSymbolTemplate">;
+    const AbstractExpansionSymbolTemplate: typeof gamedata.AbstractExpansionSymbolTemplate;
     /** The `gamedata.SymbolVariantUtilities` class. */
-    type SymbolVariantUtilities = JavaObject<"gamedata.SymbolVariantUtilities">;
+    const SymbolVariantUtilities: typeof gamedata.SymbolVariantUtilities;
     /** The `gamedata.TileSet` class. */
-    type TileSet = JavaObject<"gamedata.TileSet">;
+    const TileSet: typeof gamedata.TileSet;
     /** The `gamedata.Silhouette` class. */
-    type Silhouette = JavaObject<"gamedata.Silhouette">;
+    const Silhouette: typeof gamedata.Silhouette;
 
     /**
      * Declares this plug-in script to be an `EXTENSION` plug-in.

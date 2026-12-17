@@ -99,7 +99,44 @@ declare interface JavaPackage<T extends string> extends JavaObject<T> {
  * must be the fully qualified name of a Java class.
  */
 declare interface JavaClass<T extends string> extends JavaObject<T> {
+    /**
+     * Creates a Java object instance. For classes, pass constructor
+     * arguments as usual. For simple interfaces (single abstract method),
+     * a JavaScript function can be passed as a shorthand implementation.
+     * For example:
+     * 
+     * ```
+     * new java.lang.Runnable(() => println("I ran!"));
+     * ```
+     */
+    new (...args: any[]): JavaObject<T>;
 }
+
+/**
+ * A JavaScript implementation object used to implement Java interfaces or
+ * override Java class members when creating adapters.
+ */
+declare interface JavaAdapterImplementation {
+    [memberName: string]: any;
+}
+
+/**
+ * Creates an adapter object that implements one or more Java interfaces,
+ * optionally extends one Java class, and uses the final argument object as
+ * the implementation.
+ * 
+ * Example:
+ * 
+ * ```
+ * let runnable = new JavaAdapter(
+ *     java.lang.Runnable,
+ *     { run() { println("I ran!"); } }
+ * );
+ * ```
+ */
+declare const JavaAdapter: {
+    new (...typesAndImplementation: Array<JavaClass<any> | JavaAdapterImplementation>): JavaObject<any>;
+};
 
 /**
  * The `Packages` constant provides access to the entire

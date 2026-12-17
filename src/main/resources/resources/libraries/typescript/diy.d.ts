@@ -11,17 +11,11 @@
  * [developer manual page on DIY components](https://cgjennings.github.io/se3docs/dm-diy.html).
  */
 declare module diy {
-    /** The DIY game component class. */
-    type DIY = JavaObject<"arkham.diy.DIY">;
-
-    /** The DIYSheet class used to create sheets (faces) for DIY components. */
-    type DIYSheet = JavaObject<"arkham.diy.DIYSheet">;
-
     /** An enumeration of possible face styles. */
-    type FaceStyle = JavaObject<"arkham.diy.DIY.FaceStyle">;
+    const FaceStyle: typeof DIY.FaceStyle;
 
     /** An enumeration of possible rules for interacting with components in a deck. */
-    type DeckSnappingHint = JavaObject<"arkham.sheet.Sheet.DeckSnappingHint">;
+    const DeckSnappingHint: typeof arkham.sheet.Sheet.DeckSnappingHint;
 
     /**
      * Enumeration of the values that can be set on
@@ -105,6 +99,23 @@ declare module diy {
          */
         onRead(diy: DIY, oos: JavaObject<"ca.cgjennings.io.SEObjectInputStream">): void;
     }
+
+    /**
+     * The lifecycle functions supplied by a script that uses the DIY library.
+     * These declarations provide contextual argument types even though the
+     * script implements the contract implicitly.
+     */
+    function create(diy: DIY): void;
+    function createInterface(diy: DIY, editor: JavaObject<"arkham.diy.DIYEditor">): void;
+    function createFrontPainter(diy: DIY, sheet: DIYSheet): void;
+    function createBackPainter(diy: DIY, sheet: DIYSheet): void;
+    function paintFront(g: JavaObject<"java.awt.Graphics2D">, diy: DIY, sheet: DIYSheet): void;
+    function paintBack(g: JavaObject<"java.awt.Graphics2D">, diy: DIY, sheet: DIYSheet): void;
+    function onClear(diy: DIY): void;
+    function onWrite(diy: DIY, oos: JavaObject<"ca.cgjennings.io.SEObjectOutputStream">): void;
+    function onRead(diy: DIY, ois: JavaObject<"ca.cgjennings.io.SEObjectInputStream">): void;
+    function getPortraitCount(): number;
+    function getPortrait(index: number): JavaObject<"java.awt.image.BufferedImage">;
 
     /**
      * Creates a test DIY instance using functions in the current script, adding

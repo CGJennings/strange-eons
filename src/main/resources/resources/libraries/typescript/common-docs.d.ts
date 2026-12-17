@@ -25,54 +25,54 @@ declare module common {
     const global: object;
 
     /** A reference to the `java` root package. */
-    type java = JavaPackage<"java">;
+    const java: JavaPackage<"java">;
     /** A reference to the `javax` root package. */
-    type javax = JavaPackage<"javax">;
+    const javax: JavaPackage<"javax">;
     /** A reference to the `org` root package. */
-    type org = JavaPackage<"org">;
+    const org: JavaPackage<"org">;
     /** A reference to the `ca` root package. */
-    type ca = JavaPackage<"ca">;
+    const ca: JavaPackage<"ca">;
     /** A reference to the `gamedata` root package. */
-    type gamedata = JavaPackage<"gamedata">;
+    const gamedata: JavaPackage<"gamedata">;
     /** A reference to the `resources` root package. */
-    type resources = JavaPackage<"resources">;
+    const resources: JavaPackage<"resources">;
     /** A shortcut for the `ca.cgjennings.apps.arkham` package. */
-    type arkham = JavaPackage<"arkham">;
+    const arkham: JavaPackage<"ca.cgjennings.apps.arkham">;
     /** A shortcut for the `javax.swing` package. */
-    type swing = JavaPackage<"swing">;
+    const swing: JavaPackage<"javax.swing">;
 
     /** The [Settings](https://cgjennings.github.io/se3docs/assets/javadoc/resources/Settings.html) Java class. */
-    type Settings = JavaObject<"resources.Settings">;
+    const Settings: typeof resources.Settings;
 
     /** The [Settings.Colour](https://cgjennings.github.io/se3docs/assets/javadoc/resources/Settings.Colour.html) Java class. */
-    type Color = JavaObject<"resources.Settings.Colour">;
+    const Color: typeof resources.Settings.Colour;
 
     /** The [Settings.Color](https://cgjennings.github.io/se3docs/assets/javadoc/resources/Settings.Colour.html) Java class. */
-    type Colour = JavaObject<"resources.Settings.Colour">;
+    const Colour: typeof resources.Settings.Colour;
 
     /** The standard `java.awt.Font` class. */
-    type Font = JavaObject<"java.awt.Font">;
+    const Font: typeof java.awt.Font;
 
     /** The [Settings.Region](https://cgjennings.github.io/se3docs/assets/javadoc/resources/Settings.Region.html) Java class. */
-    type Region = JavaObject<"resources.Settings.Region">;
+    const Region: typeof resources.Settings.Region;
 
     /** The [Settings.Region2D](https://cgjennings.github.io/se3docs/assets/javadoc/resources/Settings.Region2D.html) Java class. */
-    type Region2D = JavaObject<"resources.Settings.Region2D">;
+    const Region2D: typeof resources.Settings.Region2D;
 
     /** The standard `java.net.URL` class, representing a Uniform Resource Locator such as `https://strangeeons.cgjennings.ca`. */
-    type URL = JavaObject<"java.net.URL">;
+    const URL: typeof java.net.URL;
 
     /** The [ResorceKit](https://cgjennings.github.io/se3docs/assets/javadoc/resources/ResourceKit.html) Java class. */
-    type ResourceKit = JavaObject<"resources.ResourceKit">;
+    const ResourceKit: typeof resources.ResourceKit;
 
     /** The [Language](https://cgjennings.github.io/se3docs/assets/javadoc/resources/Language.html) Java class. */
-    type Language = JavaObject<"resources.Language">;
+    const Language: typeof resources.Language;
 
     /** A reference to the main application object, an instance of the [StrangeEons](https://cgjennings.github.io/se3docs/assets/javadoc/ca/cgjennings/apps/arkham/StrangeEons.html) class. */
-    const Eons: JavaObject<"arkham.StrangeEons">;
+    const Eons: typeof arkham.StrangeEons & arkham.StrangeEons;
 
     /** A reference to the active editor tab, or null if none. All editors are a subclass of the [StrangeEonsEditor](https://cgjennings.github.io/se3docs/assets/javadoc/ca/cgjennings/apps/arkham/StrangeEonsEditor.html) class.*/
-    const Editor: JavaObject<"arkham.StrangeEonsEditor">;
+    const Editor: StrangeEonsEditor | null;
 
     /**
      * A reference to the game component edited by the active editor tab,
@@ -81,7 +81,7 @@ declare module common {
      * and the game component is an instance of [GameComponent](https://cgjennings.github.io/se3docs/assets/javadoc/ca/cgjennings/apps/arkham/component/GameComponent.html).
      * (If it is a DIY component, it will be an instance of the [DIY](https://cgjennings.github.io/se3docs/assets/javadoc/ca/cgjennings/apps/arkham/diy/DIY.html) subclass.)
      */
-    const Component: JavaObject<"arkham.component.GameComponent">;
+    const Component: arkham.component.GameComponent | null;
 
     /**
      * If this is a plug-in script that is being called into by the 
@@ -89,7 +89,7 @@ declare module common {
      * [PluginContext](https://cgjennings.github.io/se3docs/assets/javadoc/ca/cgjennings/apps/arkham/plugins/PluginContext.html)
      * that describes the context in which the call is being made.
      */
-    const PluginContext: JavaObject<"arkham.plugins.PluginContext">;
+    const PluginContext: arkham.plugins.PluginContext | null;
 
     /** The path or URL that identifies the location of the source file of the running script. If the script is being run directly from a code editor, this will be the string `"Quickscript"`. */
     const sourcefile: string | "Quickscript";

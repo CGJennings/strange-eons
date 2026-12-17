@@ -3,6 +3,7 @@ package ca.cgjennings.ui.textedit;
 import ca.cgjennings.algo.StaggeredDelay;
 import ca.cgjennings.apps.arkham.StrangeEons;
 import ca.cgjennings.apps.arkham.plugins.ScriptMonkey;
+import ca.cgjennings.apps.arkham.plugins.PluginRoot;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompilationFactory;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompilationRoot;
 import ca.cgjennings.apps.arkham.plugins.typescript.CompletionInfo;
@@ -16,6 +17,9 @@ import ca.cgjennings.apps.arkham.plugins.typescript.SignatureHelp;
 import ca.cgjennings.apps.arkham.plugins.typescript.SourceUnit;
 import ca.cgjennings.apps.arkham.plugins.typescript.TSLanguageServices;
 import ca.cgjennings.apps.arkham.project.ProjectUtilities;
+import ca.cgjennings.apps.arkham.project.Member;
+import ca.cgjennings.apps.arkham.project.Project;
+import ca.cgjennings.apps.arkham.project.Task;
 import ca.cgjennings.text.EscapeUtil;
 import ca.cgjennings.text.MarkdownTransformer;
 import ca.cgjennings.ui.IconProvider;
@@ -167,6 +171,10 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         fileName = root.getSuggestedIdentifier(file);
         completionDetails.clear();
         hoverCache.clear();
+        signatureHelpCache.clear();
+        pointCompletionKey = null;
+        pointCompletionRequestKey = null;
+        pointCachedCompletionInfo = null;
         clearAuxiliaryUnits(previousRoot);
         lastAnalyzedSource = null;
         if (root != null && root.get(fileName) == null) {
@@ -190,10 +198,15 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     private String fileName;
     private CompilationRoot root;
     private AutoCompletion ac;
+    private long hoverRequestKey = -1L;
+    private long currentHoverKey = -1L;
     private final Map<Long, Overview> hoverCache = new HashMap<>();
     private String completionKey;
     private String completionRequestKey;
     private CompletionInfo cachedCompletionInfo;
+    private String pointCompletionKey;
+    private String pointCompletionRequestKey;
+    private CompletionInfo pointCachedCompletionInfo;
     private final Map<String, SignatureHelp> signatureHelpCache = new HashMap<>();
     private volatile boolean warmUpInProgress;
     private String lastAnalyzedSource;
@@ -260,12 +273,15 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         addLibraryTypeInfo("common", generatedUnits);
         try {
             String commonSource = ScriptMonkey.getLibrary("common");
-            generatedUnits.put(auxiliaryUnitPath("lib", "common", ".js"), commonSource);
             collectDependencies(commonSource, generatedUnits, importedLibraries, importedClasses, importedPackages, 1);
         } catch (IOException ex) {
             StrangeEons.log.log(Level.FINE, "could not load common library type context", ex);
         }
         collectDependencies(sourceText, generatedUnits, importedLibraries, importedClasses, importedPackages, 0);
+        if (importedLibraries.contains("extension") || isPluginScript()) {
+            addTypeResource("libraries/typescript/plugin-script.d.ts",
+                    "types/contracts/plugin-script", generatedUnits, false);
+        }
         addQualifiedJavaReferences(sourceText, generatedUnits);
 
         for (String packageName : importedPackages) {
@@ -294,6 +310,11 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         Set<String> resolved = new HashSet<>();
         while (references.find()) {
             String reference = references.group();
+            String packageDeclaration = JavaTypes.getTypeScriptPackageNamespaceInfo(reference);
+            if (packageDeclaration != null) {
+                generatedUnits.put(auxiliaryUnitPath("java-package-namespace", reference, ".d.ts"),
+                        packageDeclaration);
+            }
             String candidate = reference;
             while (candidate.indexOf('.') >= 0 && resolved.add(candidate)) {
                 String declaration = JavaTypes.getTypeScriptNamespaceInfo(candidate);
@@ -394,6 +415,58 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         boolean current = addTypeResource("libraries/" + libName + ".d.ts", "types/" + libName, generatedUnits, false);
         boolean documented = addTypeResource("libraries/typescript/" + libName + ".d.ts", "types/doc-" + libName, generatedUnits, true);
         return current || documented;
+    }
+
+    private boolean isPluginScript() {
+        if (file == null || !file.isFile()) {
+            return false;
+        }
+        Project project = StrangeEons.getOpenProject();
+        if (project == null) {
+            return false;
+        }
+        Member member = project.findMember(file);
+        if (member == null) {
+            return false;
+        }
+        Task task = member.getTask();
+        if (task == null) {
+            return false;
+        }
+        File rootFile = new File(task.getFile(), PluginRoot.ROOT_FILE);
+        if (!rootFile.isFile()) {
+            return false;
+        }
+        try {
+            PluginRoot root = new PluginRoot(rootFile);
+            String taskRelative = normalizeProjectPath(
+                    ProjectUtilities.makeFileRelativeTo(task.getFile(), file).getPath());
+            String resourceRelative = taskRelative.startsWith("resources/")
+                    ? taskRelative.substring("resources/".length()) : taskRelative;
+            for (String identifier : root.getPluginIdentifiers()) {
+                if (identifier == null || !identifier.startsWith(PluginRoot.SCRIPT_PREFIX)) {
+                    continue;
+                }
+                String resource = identifier.substring(PluginRoot.SCRIPT_PREFIX.length());
+                if (resource.startsWith("res://")) {
+                    resource = resource.substring("res://".length());
+                }
+                resource = normalizeProjectPath(resource);
+                while (resource.startsWith("/")) {
+                    resource = resource.substring(1);
+                }
+                if (resource.equals(taskRelative) || resource.equals(resourceRelative)) {
+                    return true;
+                }
+            }
+        } catch (IOException | RuntimeException ex) {
+            StrangeEons.log.log(Level.FINE, "could not inspect plug-in root for script contract", ex);
+        }
+        return false;
+    }
+
+    private static String normalizeProjectPath(String path) {
+        return path == null ? "" : path.replace('\\', '/');
     }
 
     private boolean addResourceLibraryTypeInfo(String libName, Map<String, String> generatedUnits) {
@@ -541,23 +614,36 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         public String getToolTipText(RTextArea textArea, MouseEvent mouseEvent) {
             int offset = textArea.viewToModel2D(mouseEvent.getPoint());
             String text = textArea.getText();
-            if (root == null || !TSLanguageServices.getShared().isLoaded() || warmUpInProgress) {
+            if (root == null || !TSLanguageServices.getShared().isLoaded()) {
                 return null;
             }
             long key = (((long) text.hashCode()) << 32) | (offset & 0xffffffffL);
+            currentHoverKey = key;
             Overview cached = hoverCache.get(key);
             if (cached != null && !cached.isEmpty()) {
                 return cached.toMarkup(markdown, styleTag);
             }
-            updateSourceContext(text);
-            Overview overview = root.getOverview(fileName, offset);
-            if (overview != null && !overview.isEmpty()) {
-                prettifyOverviewDisplay(overview);
-                if (hoverCache.size() >= 64) {
-                    hoverCache.clear();
-                }
-                hoverCache.put(key, overview);
-                return overview.toMarkup(markdown, styleTag);
+            if (key != hoverRequestKey) {
+                hoverRequestKey = key;
+                textArea.setToolTipText(null);
+                updateSourceContext(text);
+                root.getOverview(fileName, offset, overview -> {
+                    if (key != currentHoverKey) {
+                        return;
+                    }
+                    if (overview != null && !overview.isEmpty()) {
+                        prettifyOverviewDisplay(overview);
+                        if (hoverCache.size() >= 64) {
+                            hoverCache.clear();
+                        }
+                        hoverCache.put(key, overview);
+                        String markup = overview.toMarkup(markdown, styleTag);
+                        textArea.setToolTipText(markup);
+                        textArea.repaint();
+                    } else {
+                        textArea.setToolTipText(null);
+                    }
+                });
             }
             return null;
         }
@@ -740,20 +826,27 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                 }
             }
 
-            String requestKey = prefix + '\0' + caret + '\0' + text.hashCode();
+            String requestKey = completionRequestKey(prefix, caret, text);
             CompletionInfo info = null;
-            if (requestKey.equals(completionKey)) {
+            if (requestKey.equals(completionKey) && cachedCompletionInfo != null) {
                 info = cachedCompletionInfo;
             } else if (!requestKey.equals(completionRequestKey)) {
                 completionRequestKey = requestKey;
+                final int requestedCaret = caret;
+                final String requestedPrefix = prefix;
                 root.getCodeCompletions(fileName, caret, result -> {
                     if (!requestKey.equals(completionRequestKey)) {
                         return;
                     }
-                    completionKey = requestKey;
-                    cachedCompletionInfo = result;
+                    if (result != null) {
+                        completionKey = requestKey;
+                        cachedCompletionInfo = result;
+                    } else if (requestKey.equals(completionKey)) {
+                        completionKey = null;
+                        cachedCompletionInfo = null;
+                    }
                     completionRequestKey = null;
-                    if (result != null && ac != null && !ac.isPopupVisible()) {
+                    if (result != null && shouldAutoRefreshPopup(requestedCaret, requestedPrefix)) {
                         ac.doCompletion();
                     }
                 });
@@ -873,22 +966,24 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
             String text = jtc.getText();
             updateSourceContext(text);
             String prefix = getAlreadyEnteredText(text, offset);
-            String requestKey = prefix + '\0' + offset + '\0' + text.hashCode();
+            String requestKey = completionRequestKey(prefix, offset, text);
             CompletionInfo info = null;
-            if (requestKey.equals(completionKey)) {
-                info = cachedCompletionInfo;
-            } else if (!requestKey.equals(completionRequestKey)) {
-                completionRequestKey = requestKey;
+            if (requestKey.equals(pointCompletionKey) && pointCachedCompletionInfo != null) {
+                info = pointCachedCompletionInfo;
+            } else if (!requestKey.equals(pointCompletionRequestKey)) {
+                pointCompletionRequestKey = requestKey;
                 root.getCodeCompletions(fileName, offset, result -> {
-                    if (!requestKey.equals(completionRequestKey)) {
+                    if (!requestKey.equals(pointCompletionRequestKey)) {
                         return;
                     }
-                    completionKey = requestKey;
-                    cachedCompletionInfo = result;
-                    completionRequestKey = null;
-                    if (result != null && ac != null && !ac.isPopupVisible()) {
-                        ac.doCompletion();
+                    if (result != null) {
+                        pointCompletionKey = requestKey;
+                        pointCachedCompletionInfo = result;
+                    } else if (requestKey.equals(pointCompletionKey)) {
+                        pointCompletionKey = null;
+                        pointCachedCompletionInfo = null;
                     }
+                    pointCompletionRequestKey = null;
                 });
             }
 
@@ -951,14 +1046,10 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                 return Collections.emptyList();
             }
             int caret = jtc.getCaretPosition();
-            String signatureKey = fileName + '\0' + caret;
             String text = jtc.getText();
             updateSourceContext(text);
-            root.getSignatureHelp(fileName, caret, help -> {
-                if (help != null) {
-                    signatureHelpCache.put(signatureKey, help);
-                }
-            });
+            putSignatureHelp(signatureHelpKey(caret, text), root.getSignatureHelp(fileName, caret));
+            root.getSignatureHelp(fileName, caret, help -> putSignatureHelp(signatureHelpKey(caret, text), help));
             CompletionInfo info = cachedCompletionInfo;
             if (info == null) {
                 return Collections.emptyList();
@@ -1247,7 +1338,10 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                 if (index < 0 || index >= details.actions.size()) {
                     return;
                 }
-                details.actions.get(index).apply(editor);
+                CodeAction action = details.actions.get(index);
+                if (action != null && action.hasApplicableChanges(fileName, editor)) {
+                    action.apply(editor, fileName);
+                }
             } catch (NumberFormatException ex) {
                 StrangeEons.log.log(Level.WARNING, "invalid code action link", ex);
             }
@@ -1326,7 +1420,21 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
         }
 
         private List<ParameterizedCompletion.Parameter> getParameters() {
-            SignatureHelp signatureHelp = signatureHelpCache.get(fileName + '\0' + position);
+            SignatureHelp signatureHelp = null;
+            if (editor != null && root != null && fileName != null) {
+                String text = editor.getText();
+                int caret = editor.getCaretPosition();
+                String signatureKey = signatureHelpKey(caret, text);
+                signatureHelp = signatureHelpCache.get(signatureKey);
+                if (signatureHelp == null && !warmUpInProgress && TSLanguageServices.getShared().isLoaded()) {
+                    updateSourceContext(text);
+                    signatureHelp = root.getSignatureHelp(fileName, caret);
+                    putSignatureHelp(signatureKey, signatureHelp);
+                }
+            }
+            if (signatureHelp == null) {
+                signatureHelp = signatureHelpCache.get(signatureHelpKey(position, editor == null ? null : editor.getText()));
+            }
             if (signatureHelp != null && signatureHelp.items != null
                     && signatureHelp.selectedItem >= 0
                     && signatureHelp.selectedItem < signatureHelp.items.size()) {
@@ -1453,11 +1561,18 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
                     actions.append("<p class='head'>Quick fixes:</p>");
                     for (int i = 0; i < details.actions.size(); ++i) {
                         CodeAction action = details.actions.get(i);
-                        if (action == null || action.description == null) continue;
+                        if (action == null || action.description == null
+                                || !action.hasApplicableChanges(fileName, editor)) {
+                            continue;
+                        }
+                        String label = action.description;
+                        if (action.hasExternalChanges(fileName, editor)) {
+                            label += " (current file only)";
+                        }
                         actions.append("<p><a href='se-action:")
                                 .append(i)
                                 .append("'>")
-                                .append(EscapeUtil.escapeHtml(action.description))
+                                .append(EscapeUtil.escapeHtml(label))
                                 .append("</a></p>");
                     }
                     markup += actions;
@@ -1654,6 +1769,63 @@ public class TypeScriptCodeSupport extends DefaultCodeSupport {
     
     private String styleTag;
     private MarkdownTransformer markdown;
+
+    private String completionRequestKey(String prefix, int offset, String text) {
+        return prefix + '\0' + offset + '\0' + text.hashCode();
+    }
+
+    private boolean shouldAutoRefreshPopup(int requestedCaret, String requestedPrefix) {
+        if (ac == null || ac.isPopupVisible() || editor == null) {
+            return false;
+        }
+        JTextComponent textArea = editor.getTextArea();
+        if (textArea == null || !textArea.isFocusOwner()) {
+            return false;
+        }
+        int currentCaret = textArea.getCaretPosition();
+        if (currentCaret != requestedCaret) {
+            return false;
+        }
+        String text = textArea.getText();
+        String currentPrefix = alreadyEnteredText(text, currentCaret);
+        if (completionKey == null) {
+            return false;
+        }
+        return requestedPrefix.equals(currentPrefix)
+                && completionKey.equals(completionRequestKey(currentPrefix, currentCaret, text));
+    }
+
+    private String alreadyEnteredText(String text, int offset) {
+        if (text == null || offset < 0) {
+            return "";
+        }
+        int end = Math.min(offset, text.length());
+        int start = end - 1;
+        while (start >= 0) {
+            char ch = text.charAt(start);
+            if (!(Character.isJavaIdentifierPart(ch) || ch == '@')) {
+                break;
+            }
+            --start;
+        }
+        ++start;
+        return start == end ? "" : text.substring(start, end);
+    }
+    
+    private String signatureHelpKey(int position, String text) {
+        int hash = text == null ? 0 : text.hashCode();
+        return fileName + '\0' + position + '\0' + hash;
+    }
+
+    private void putSignatureHelp(String key, SignatureHelp help) {
+        if (key == null || help == null) {
+            return;
+        }
+        if (signatureHelpCache.size() >= 128 && !signatureHelpCache.containsKey(key)) {
+            signatureHelpCache.clear();
+        }
+        signatureHelpCache.put(key, help);
+    }
 
     private static <T extends Overview> T prettifyOverviewDisplay(T overview) {
         if (overview != null && overview.display != null) {
